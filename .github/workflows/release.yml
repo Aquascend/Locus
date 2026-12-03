@@ -3,24 +3,33 @@ name: Release Windows x64
 on:
   push:
     tags: ['v*']
+  create:
 
 permissions:
   contents: write
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   release:
-    if: github.event.deleted == false
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted) ||
+      (github.event_name == 'create' && github.event.ref_type == 'branch' && startsWith(github.event.ref, 'release/v'))
+    concurrency:
+      group: ${{ github.event_name == 'create' && github.ref_name || format('release/{0}', github.ref_name) }}
+      cancel-in-progress: false
     runs-on: windows-2025
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Read the version tag from the triggering ref
+        run: |
+          $tag = $env:GITHUB_REF_NAME -creplace '^release/', ''
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid release ref: $env:GITHUB_REF_NAME" }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
       - name: Select the Windows MSVC toolchain
         run: rustup default stable-x86_64-pc-windows-msvc
       - name: Install Rust documentation and library notices
@@ -30,7 +39,7 @@ jobs:
       - name: Build release executable
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Validate versions and package the installer and ZIP
-        run: ./installer/package.ps1 -Tag $env:GITHUB_REF_NAME -RepositoryUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+        run: ./installer/package.ps1 -Tag $env:RELEASE_TAG -RepositoryUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
       - name: Verify installation, reinstallation and portable files
         run: |
           $portable = Join-Path $env:RUNNER_TEMP 'portable'
@@ -54,7 +63,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $commit = git rev-parse --verify 'HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify the tested commit.' }
+          if ($env:GITHUB_EVENT_NAME -eq 'create' -and !(git tag --list $tag)) {
+            gh api --method POST "$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$commit" --silent
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Tag creation failed. Checking whether $tag was created concurrently." }
+          }
+          $taggedCommit = gh api "$repo/commits/tags/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $taggedCommit -cne $commit) { throw "$tag must point to the tested commit $commit." }
           $draft = gh release view $tag --json isDraft --jq .isDraft
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag --draft --verify-tag --title "Locus $tag" --generate-notes

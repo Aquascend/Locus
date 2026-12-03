@@ -83,6 +83,8 @@ git tag v0.4.3
 git push origin v0.4.3
 ```
 
+也可以直接在 GitHub 上从该提交创建 `release/v0.4.3` 分支。测试和安装包验证通过后，工作流会为该提交创建 `v0.4.3` 标签并继续发布。
+
 GitHub Actions 会在 Windows 上测试、构建，并将安装程序和便携 ZIP 附到 Release 草稿。首个正式版由维护者在 GitHub 的 Releases 页面检查后点击「Publish release」公开。已有正式版后，后续版本随标签自动发布。每个正式版本使用相同的附件名，因此上面的最新版链接可重复使用。
 
 ## 许可
