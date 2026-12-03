@@ -1,0 +1,73 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    runs-on: windows-2025
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select the Windows MSVC toolchain
+        run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Install Rust documentation and library notices
+        run: rustup component add rust-docs
+      - name: Run tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Build release executable
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Validate versions and package the installer and ZIP
+        run: ./installer/package.ps1 -Tag $env:GITHUB_REF_NAME -RepositoryUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
+      - name: Verify installation, reinstallation and portable files
+        run: |
+          $portable = Join-Path $env:RUNNER_TEMP 'portable'
+          Expand-Archive -LiteralPath dist/Locus-Portable-x64.zip -DestinationPath $portable
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs/Locus'
+          foreach ($pass in 1..2) {
+            $setup = Start-Process dist/Locus-Setup-x64.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "Setup pass $pass failed ($($setup.ExitCode))." }
+            foreach ($name in 'Locus.exe','LICENSE','THIRD-PARTY-NOTICES.txt','COPYRIGHT-library.html') {
+              if ((Get-FileHash "$installed/$name").Hash -ne (Get-FileHash "$portable/$name").Hash) {
+                throw "Installed and portable copies of $name differ."
+              }
+            }
+          }
+          $programs = [Environment]::GetFolderPath('Programs')
+          $shortcut = Get-Content -LiteralPath "$programs/Locus/获取 Locus 最新版本.url"
+          if ($shortcut -notcontains "URL=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/latest") {
+            throw 'Unexpected update shortcut URL.'
+          }
+      - name: Upload release assets and prepare the first release for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $draft = gh release view $tag --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --draft --verify-tag --title "Locus $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Could not create release draft for $tag." }
+          } elseif ($draft -ne 'true') {
+            throw "Release $tag has already been published."
+          }
+          gh release upload $tag dist/Locus-Setup-x64.exe dist/Locus-Portable-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload both assets for $tag." }
+          $published = gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq length
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check for a published stable release.' }
+          if ($published -eq '1') {
+            gh release edit $tag --draft=false
+          } else {
+            Write-Output "Review the first release in GitHub Releases and click 'Publish release' when ready."
+          }
