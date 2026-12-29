@@ -1,4 +1,4 @@
-use crate::{file_menu::CUSTOMIZABLE, list, model::{ModifiedAge, SortKey}};
+use crate::{chrome::ColorStyle, file_menu::CUSTOMIZABLE, list, model::{ModifiedAge, SortKey}};
 use std::{
     cell::Cell,
     mem::size_of,
@@ -30,7 +30,10 @@ pub enum ThemeMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeMode,
+    pub style: ColorStyle,
     pub toolbar_at_bottom: bool,
+    pub show_hidden_files: bool,
+    pub zebra_rows: bool,
     pub page_size: usize,
     pub list_end_space: bool,
     pub search_subfolders: bool,
@@ -55,7 +58,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            toolbar_at_bottom: true,
+            style: ColorStyle::Celadon,
+            toolbar_at_bottom: false,
+            show_hidden_files: true,
+            zebra_rows: false,
             page_size: 100,
             list_end_space: true,
             search_subfolders: true,
@@ -104,7 +110,8 @@ impl Settings {
             };
         }
         apply_changed!(
-            theme, toolbar_at_bottom, page_size, list_end_space, search_subfolders,
+            theme, style, toolbar_at_bottom, show_hidden_files, zebra_rows,
+            page_size, list_end_space, search_subfolders,
             sidebar_visible, hidden_menu_commands, menu_extensions,
             show_modified, show_size, show_kind, show_parent, show_extension,
             show_created, show_accessed, show_attributes
@@ -174,9 +181,10 @@ impl Settings {
         let existing = format!("theme={mode}\ntoolbar_at_bottom={}\npage_size={}\nsidebar={}\ncolor_recent={}\nmodified={}\nsize={}\nkind={}\nparent={}\nsearch_subfolders={}\nmenu_hidden={}\nlist_end_space={}\nmenu_extensions={}",
             self.toolbar_at_bottom, self.page_size, self.sidebar_visible, self.highlight_recent_rows, self.show_modified,
             self.show_size, self.show_kind, self.show_parent, self.search_subfolders, self.hidden_menu_commands, self.list_end_space, self.menu_extensions.join(","));
-        format!("{existing}\nrelative_recency={}\ndefault_sort={}\ndefault_sort_desc={}\nextension={}\ncreated={}\naccessed={}\nattributes={}",
+        format!("{existing}\nrelative_recency={}\ndefault_sort={}\ndefault_sort_desc={}\nextension={}\ncreated={}\naccessed={}\nattributes={}\nshow_hidden={}\nzebra={}\nstyle={}",
             self.relative_recency, self.default_sort.preference_name(), self.default_sort_desc,
-            self.show_extension, self.show_created, self.show_accessed, self.show_attributes)
+            self.show_extension, self.show_created, self.show_accessed, self.show_attributes,
+            self.show_hidden_files, self.zebra_rows, self.style as u8)
     }
 
     fn decode(text: &str) -> Self {
@@ -205,6 +213,11 @@ impl Settings {
                         prefs.hidden_menu_commands = bits;
                     }
                 }
+                "style" => {
+                    if let Ok(index) = value.parse::<u8>() {
+                        prefs.style = ColorStyle::from_index(index);
+                    }
+                }
                 "menu_extensions" => {
                     prefs.menu_extensions = value
                         .split(',')
@@ -215,6 +228,8 @@ impl Settings {
                 name => {
                     let setting = match name {
                         "toolbar_at_bottom" => &mut prefs.toolbar_at_bottom,
+                        "show_hidden" => &mut prefs.show_hidden_files,
+                        "zebra" => &mut prefs.zebra_rows,
                         "sidebar" => &mut prefs.sidebar_visible,
                         "list_end_space" => &mut prefs.list_end_space,
                         "color_recent" => &mut prefs.highlight_recent_rows,
@@ -300,6 +315,9 @@ const SEARCH_SUBFOLDERS: i32 = 124;
 const TOOLBAR_BOTTOM: i32 = 145;
 const TOOLBAR_TOP: i32 = 146;
 const LIST_END_SPACE: i32 = 147;
+const SHOW_HIDDEN: i32 = 148;
+const ZEBRA: i32 = 150;
+const LIST_OPTIONS_HEADING: i32 = 151;
 const KEY_LIST: i32 = 132;
 const MENU_LIST: i32 = 141;
 const EXTENSIONS_HEADING: i32 = 152;
@@ -318,12 +336,20 @@ const HIGHLIGHT_OFF: i32 = 170;
 const HIGHLIGHT_TIME: i32 = 171;
 const HIGHLIGHT_RANK: i32 = 172;
 const HIGHLIGHT_NOTE: i32 = 173;
-const SECTION_HEADINGS: &[i32] = &[110, 119, 143, 133, 140, EXTENSIONS_HEADING, SORT_HEADING, HIGHLIGHT_HEADING];
+const RANK_NEWEST: i32 = 174;
+const RANK_OLDEST: i32 = 179;
+const STYLE_HEADING: i32 = 180;
+const STYLE_FIRST: i32 = 181;
+const STYLE_LAST: i32 = 187;
+const SECTION_HEADINGS: &[i32] = &[110, 119, 143, 133, 140, EXTENSIONS_HEADING, SORT_HEADING, HIGHLIGHT_HEADING, LIST_OPTIONS_HEADING, STYLE_HEADING];
 const APPEARANCE_CONTROLS: &[i32] = &[110, 118, THEME_SYSTEM, THEME_LIGHT, THEME_DARK, 144,
-    TOOLBAR_BOTTOM, TOOLBAR_TOP, 143, SIDEBAR, SEARCH_SUBFOLDERS];
+    TOOLBAR_BOTTOM, TOOLBAR_TOP, 143, SIDEBAR, SEARCH_SUBFOLDERS,
+    LIST_OPTIONS_HEADING, SHOW_HIDDEN, ZEBRA, 149,
+    STYLE_HEADING, STYLE_FIRST, 182, 183, 184, 185, 186, STYLE_LAST];
 const LIST_CONTROLS: &[i32] = &[119, 129, MODIFIED, SIZE, KIND, PARENT, EXTENSION, CREATED, ACCESSED,
     ATTRIBUTES, 116, PAGE_SIZE, 128, LIST_END_SPACE, SORT_HEADING, SORT_NOTE, SORT_BY, ASCENDING, DESCENDING,
-    HIGHLIGHT_HEADING, HIGHLIGHT_OFF, HIGHLIGHT_TIME, HIGHLIGHT_RANK, 125, 126, 127, HIGHLIGHT_NOTE];
+    HIGHLIGHT_HEADING, HIGHLIGHT_OFF, HIGHLIGHT_TIME, HIGHLIGHT_RANK, HIGHLIGHT_NOTE,
+    125, 126, 127, RANK_NEWEST, 175, 176, 177, 178, RANK_OLDEST];
 const UPDATE_METRICS: u32 = WM_APP + 1;
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("搜索当前目录", "Ctrl+F"),
@@ -342,11 +368,15 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("重命名 / 刷新", "F2 / F5"),
     ("撤回上一次移动或重命名", "Ctrl+Z"),
     ("剪切 / 复制 / 粘贴", "Ctrl+X / Ctrl+C / Ctrl+V"),
+    ("新建文件夹", "Ctrl+Shift+N"),
+    ("复制完整路径", "Ctrl+Shift+C"),
+    ("删除 / 永久删除", "Delete / Shift+Delete"),
     ("全选", "Ctrl+A"),
     ("属性", "Alt+Enter"),
     ("打开右键菜单", "Shift+F10"),
 ];
 
+#[derive(Clone, Copy)]
 struct Palette {
     paper: u32,
     surface: u32,
@@ -359,8 +389,8 @@ struct Palette {
     accent: u32,
 }
 impl Palette {
-    const fn new(dark: bool) -> Self {
-        let theme = crate::chrome::Palette::new(dark);
+    fn new(dark: bool, style: ColorStyle) -> Self {
+        let theme = crate::chrome::Palette::styled(dark, style);
         Self {
             paper: theme.caption,
             surface: theme.surface,
@@ -374,8 +404,6 @@ impl Palette {
         }
     }
 }
-const LIGHT: Palette = Palette::new(false);
-const DARK: Palette = Palette::new(true);
 
 struct Brushes {
     paper: HBRUSH,
@@ -403,6 +431,7 @@ struct Dialog {
     result: Cell<Option<Settings>>,
     page: Cell<i32>,
     dark: Cell<bool>,
+    style: Cell<ColorStyle>,
     heading: Cell<HFONT>,
     light_brushes: Brushes,
     dark_brushes: Brushes,
@@ -414,17 +443,14 @@ impl Dialog {
             result: Cell::new(None),
             page: Cell::new(APPEARANCE),
             dark: Cell::new(current.is_dark()),
+            style: Cell::new(current.style),
             heading: Cell::new(null_mut()),
-            light_brushes: Brushes::new(&LIGHT),
-            dark_brushes: Brushes::new(&DARK),
+            light_brushes: Brushes::new(&Palette::new(false, ColorStyle::Celadon)),
+            dark_brushes: Brushes::new(&Palette::new(true, ColorStyle::Celadon)),
         }
     }
-    fn palette(&self) -> &Palette {
-        if self.dark.get() {
-            &DARK
-        } else {
-            &LIGHT
-        }
+    fn palette(&self) -> Palette {
+        Palette::new(self.dark.get(), self.style.get())
     }
     fn brushes(&self) -> &Brushes {
         if self.dark.get() {
@@ -459,6 +485,20 @@ unsafe fn theme_choice(hwnd: HWND) -> ThemeMode {
     } else {
         ThemeMode::System
     }
+}
+
+unsafe fn style_choice(hwnd: HWND) -> ColorStyle {
+    for index in 0..crate::chrome::STYLE_COUNT as i32 {
+        if checked(hwnd, STYLE_FIRST + index) {
+            return ColorStyle::from_index(index as u8);
+        }
+    }
+    ColorStyle::Celadon
+}
+
+unsafe fn apply_style(hwnd: HWND, dialog: &Dialog) {
+    dialog.style.set(style_choice(hwnd));
+    redraw(hwnd);
 }
 
 unsafe fn redraw(hwnd: HWND) {
@@ -519,21 +559,17 @@ unsafe fn change_page(hwnd: HWND, dialog: &Dialog, page: i32) {
 
 unsafe fn update_highlight_preview(hwnd: HWND) {
     let ranked = checked(hwnd, HIGHLIGHT_RANK);
-    let labels = if ranked {
-        ["最新一批", "稍早", "较早"]
-    } else {
-        ["10 分钟内", "10–60 分钟", "1–24 小时"]
-    };
     let note = if ranked {
-        "按本目录内文件的修改时间排名，同一时间同色。搜索结果按经过时间显示。"
+        "文件和文件夹一起按修改时间排名，相同时间同色。搜索结果按经过时间显示。"
     } else {
         "越接近现在，行底色越明显。超过 24 小时后恢复普通底色。"
     };
-    let show = if checked(hwnd, HIGHLIGHT_OFF) { SW_HIDE } else { SW_SHOWNA };
-    for (id, label) in (125..=127).zip(labels).chain([(HIGHLIGHT_NOTE, note)]) {
+    SetDlgItemTextW(hwnd, HIGHLIGHT_NOTE, wide(note).as_ptr());
+    let enabled = !checked(hwnd, HIGHLIGHT_OFF);
+    for id in (125..=127).chain(RANK_NEWEST..=RANK_OLDEST).chain([HIGHLIGHT_NOTE]) {
         let control = GetDlgItem(hwnd, id);
-        SetWindowTextW(control, wide(label).as_ptr());
-        ShowWindow(control, show);
+        let visible = enabled && (id == HIGHLIGHT_NOTE || ranked == (id >= RANK_NEWEST));
+        ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
         InvalidateRect(control, null(), 1);
     }
 }
@@ -627,6 +663,10 @@ unsafe fn fill_settings(hwnd: HWND, dialog: &Dialog) {
         ThemeMode::Dark => THEME_DARK,
     };
     CheckRadioButton(hwnd, THEME_SYSTEM, THEME_DARK, theme);
+    CheckRadioButton(hwnd, STYLE_FIRST, STYLE_LAST, STYLE_FIRST + prefs.style as i32);
+    for (index, &style) in crate::chrome::STYLES.iter().enumerate() {
+        SetDlgItemTextW(hwnd, STYLE_FIRST + index as i32, wide(style.label()).as_ptr());
+    }
     CheckRadioButton(
         hwnd,
         TOOLBAR_BOTTOM,
@@ -639,6 +679,8 @@ unsafe fn fill_settings(hwnd: HWND, dialog: &Dialog) {
     );
     for (id, on) in [
         (SIDEBAR, prefs.sidebar_visible),
+        (SHOW_HIDDEN, prefs.show_hidden_files),
+        (ZEBRA, prefs.zebra_rows),
         (LIST_END_SPACE, prefs.list_end_space),
         (MODIFIED, prefs.show_modified),
         (SIZE, prefs.show_size),
@@ -733,7 +775,10 @@ unsafe fn capture_settings(hwnd: HWND, dialog: &Dialog) -> Option<Settings> {
             enabled
         },
         theme: theme_choice(hwnd),
+        style: style_choice(hwnd),
         toolbar_at_bottom: checked(hwnd, TOOLBAR_BOTTOM),
+        show_hidden_files: checked(hwnd, SHOW_HIDDEN),
+        zebra_rows: checked(hwnd, ZEBRA),
         page_size,
         search_subfolders: checked(hwnd, SEARCH_SUBFOLDERS),
         sidebar_visible: checked(hwnd, SIDEBAR),
@@ -818,6 +863,137 @@ unsafe fn paint_background(hwnd: HWND, dc: HDC, colors: &Palette) {
     );
 }
 
+mod aa {
+    use std::ptr::null_mut;
+    use std::sync::Once;
+    use windows_sys::Win32::{Graphics::Gdi::HDC, Graphics::GdiPlus::*};
+
+    static INIT: Once = Once::new();
+
+    fn start() {
+        INIT.call_once(|| unsafe {
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                DebugEventCallback: 0,
+                SuppressBackgroundThread: 0,
+                SuppressExternalCodecs: 0,
+            };
+            let mut token = 0usize;
+            GdiplusStartup(&mut token, &input, null_mut());
+        });
+    }
+
+    fn argb(color: u32) -> u32 {
+        0xFF00_0000 | ((color & 0xFF) << 16) | (color & 0xFF00) | ((color >> 16) & 0xFF)
+    }
+
+    pub struct Canvas {
+        graphics: *mut GpGraphics,
+    }
+
+    impl Canvas {
+        pub unsafe fn new(hdc: HDC) -> Self {
+            start();
+            let mut graphics = null_mut();
+            GdipCreateFromHDC(hdc, &mut graphics);
+            if !graphics.is_null() {
+                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            }
+            Self { graphics }
+        }
+
+        unsafe fn brush(color: u32) -> *mut GpBrush {
+            let mut solid: *mut GpSolidFill = null_mut();
+            GdipCreateSolidFill(argb(color), &mut solid);
+            solid.cast()
+        }
+
+        unsafe fn pen(color: u32, width: f32) -> *mut GpPen {
+            let mut pen = null_mut();
+            GdipCreatePen1(argb(color), width, UnitPixel, &mut pen);
+            pen
+        }
+
+        unsafe fn round_path(x: i32, y: i32, w: i32, h: i32, r: i32) -> *mut GpPath {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeAlternate, &mut path);
+            if path.is_null() {
+                return path;
+            }
+            let r = r.min(w / 2).min(h / 2).max(0);
+            let (x, y, w, h, d) = (x as f32, y as f32, w as f32, h as f32, (r * 2) as f32);
+            GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(path);
+            path
+        }
+
+        pub unsafe fn fill_round(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) {
+            if self.graphics.is_null() {
+                return;
+            }
+            let path = Self::round_path(x, y, w, h, r);
+            if path.is_null() {
+                return;
+            }
+            let brush = Self::brush(color);
+            if !brush.is_null() {
+                GdipFillPath(self.graphics, brush, path);
+                GdipDeleteBrush(brush);
+            }
+            GdipDeletePath(path);
+        }
+
+        pub unsafe fn stroke_round(&self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, width: f32) {
+            if self.graphics.is_null() {
+                return;
+            }
+            let path = Self::round_path(x, y, w, h, r);
+            if path.is_null() {
+                return;
+            }
+            let pen = Self::pen(color, width);
+            if !pen.is_null() {
+                GdipDrawPath(self.graphics, pen, path);
+                GdipDeletePen(pen);
+            }
+            GdipDeletePath(path);
+        }
+
+        pub unsafe fn fill_ellipse(&self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+            if self.graphics.is_null() {
+                return;
+            }
+            let brush = Self::brush(color);
+            if !brush.is_null() {
+                GdipFillEllipse(self.graphics, brush, x as f32, y as f32, w as f32, h as f32);
+                GdipDeleteBrush(brush);
+            }
+        }
+
+        pub unsafe fn stroke_ellipse(&self, x: i32, y: i32, w: i32, h: i32, color: u32, width: f32) {
+            if self.graphics.is_null() {
+                return;
+            }
+            let pen = Self::pen(color, width);
+            if !pen.is_null() {
+                GdipDrawEllipse(self.graphics, pen, x as f32, y as f32, w as f32, h as f32);
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    impl Drop for Canvas {
+        fn drop(&mut self) {
+            if !self.graphics.is_null() {
+                unsafe { GdipDeleteGraphics(self.graphics); }
+            }
+        }
+    }
+}
+
 unsafe fn draw_button(hwnd: HWND, id: i32, draw: &NMCUSTOMDRAW, dialog: &Dialog) {
     let colors = dialog.palette();
     let dc = draw.hdc;
@@ -831,6 +1007,7 @@ unsafe fn draw_button(hwnd: HWND, id: i32, draw: &NMCUSTOMDRAW, dialog: &Dialog)
         SelectObject(dc, font as _);
     }
     let navigation = matches!(id, APPEARANCE..=LIST_SETTINGS);
+    let swatch = matches!(id, STYLE_FIRST..=STYLE_LAST);
     solid(
         dc,
         &rect,
@@ -846,79 +1023,74 @@ unsafe fn draw_button(hwnd: HWND, id: i32, draw: &NMCUSTOMDRAW, dialog: &Dialog)
     let check = radio
         || matches!(
             id,
-            SIDEBAR | LIST_END_SPACE | MODIFIED..=SEARCH_SUBFOLDERS | EXTENSION..=ATTRIBUTES
+            SIDEBAR | LIST_END_SPACE | SHOW_HIDDEN | ZEBRA
+                | MODIFIED..=SEARCH_SUBFOLDERS | EXTENSION..=ATTRIBUTES
         );
     let hot = draw.uItemState & (CDIS_HOT | CDIS_SELECTED) != 0;
     let selected = id == IDOK || id == dialog.page.get();
-    let ink = if id == IDOK {
+    let mut ink = if id == IDOK {
         colors.paper
     } else if selected {
         colors.accent
     } else {
         colors.ink
     };
-    SetTextColor(dc, ink);
-    if check {
-        let top = (rect.top + rect.bottom - scale(14)) / 2;
-        let x = rect.left + scale(2);
-        let size = scale(14);
+    let canvas = aa::Canvas::new(dc);
+    let pen = |v: i32| scale(v).max(1) as f32;
+    let (rw, rh) = (rect.right - rect.left, rect.bottom - rect.top);
+    if swatch {
+        let style = ColorStyle::from_index((id - STYLE_FIRST) as u8);
+        let chip = crate::chrome::Palette::styled(dialog.dark.get(), style).accent;
         let active = checked(hwnd, id);
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCPenColor(
-            dc,
-            if active || hot {
-                colors.accent
-            } else {
-                colors.control_edge
-            },
-        );
-        SetDCBrushColor(
-            dc,
-            if active {
-                colors.accent
-            } else {
-                colors.surface
-            },
-        );
-        if radio {
-            Ellipse(dc, x, top, x + size, top + size);
-            if active {
-                SetDCPenColor(dc, colors.surface);
-                SetDCBrushColor(dc, colors.surface);
-                let inset = scale(4);
-                Ellipse(
-                    dc,
-                    x + inset,
-                    top + inset,
-                    x + size - inset,
-                    top + size - inset,
-                );
-            }
+        canvas.fill_round(rect.left, rect.top, rw, rh, scale(5), chip);
+        let (r, g, b) = (chip & 255, (chip >> 8) & 255, (chip >> 16) & 255);
+        ink = if (r * 299 + g * 587 + b * 114) / 1000 > 150 {
+            0x302820
         } else {
-            RoundRect(dc, x, top, x + size, top + size, scale(4), scale(4));
-            if active {
-                SetDCPenColor(dc, colors.surface);
-                MoveToEx(dc, x + scale(3), top + scale(7), null_mut());
-                LineTo(dc, x + scale(6), top + scale(10));
-                LineTo(dc, x + scale(11), top + scale(4));
-            }
+            0xffffff
+        };
+        if active || hot {
+            let width = if active { pen(2) } else { pen(1) };
+            canvas.stroke_round(
+                rect.left + scale(1),
+                rect.top + scale(1),
+                rw - scale(2),
+                rh - scale(2),
+                scale(4),
+                ink,
+                width,
+            );
         }
-        rect.left += scale(23);
+    } else if check {
+        let active = checked(hwnd, id);
+        let edge = if active || hot { colors.accent } else { colors.control_edge };
+        if radio {
+            let size = scale(15);
+            let top = (rect.top + rect.bottom - size) / 2;
+            let x = rect.left + scale(2);
+            canvas.fill_ellipse(x, top, size, size, if active { colors.accent } else { colors.surface });
+            canvas.stroke_ellipse(x, top, size, size, edge, pen(1));
+            if active {
+                let inset = scale(4);
+                canvas.fill_ellipse(x + inset, top + inset, size - inset * 2, size - inset * 2, colors.paper);
+            }
+            rect.left += scale(24);
+        } else {
+            let w = scale(28);
+            let h = scale(15);
+            let top = (rect.top + rect.bottom - h) / 2;
+            let x = rect.left + scale(2);
+            canvas.fill_round(x, top, w, h, h, if active { colors.accent } else { colors.surface });
+            canvas.stroke_round(x, top, w, h, h, edge, pen(1));
+            let knob = h - scale(4);
+            let kx = if active { x + w - knob - scale(2) } else { x + scale(2) };
+            let ky = top + scale(2);
+            canvas.fill_ellipse(kx, ky, knob, knob, if active { colors.paper } else { colors.control_edge });
+            rect.left += scale(36);
+        }
     } else if navigation {
         if selected || hot {
-            SelectObject(dc, GetStockObject(NULL_PEN));
-            SelectObject(dc, GetStockObject(DC_BRUSH));
-            SetDCBrushColor(dc, colors.selection);
-            RoundRect(
-                dc,
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-                scale(8),
-                scale(8),
-            );
+            canvas.fill_round(rect.left, rect.top, rw, rh, scale(8), colors.selection);
         }
         if selected {
             let bar = RECT {
@@ -931,29 +1103,18 @@ unsafe fn draw_button(hwnd: HWND, id: i32, draw: &NMCUSTOMDRAW, dialog: &Dialog)
         }
         rect.left += scale(15);
     } else {
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCPenColor(dc, if selected { colors.accent } else { colors.line });
-        SetDCBrushColor(
-            dc,
-            if id == IDOK {
-                colors.accent
-            } else if hot {
-                colors.selection
-            } else {
-                colors.surface
-            },
-        );
-        RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            scale(8),
-            scale(8),
-        );
+        let fill = if id == IDOK {
+            colors.accent
+        } else if hot {
+            colors.selection
+        } else {
+            colors.surface
+        };
+        let edge = if selected { colors.accent } else { colors.line };
+        canvas.fill_round(rect.left, rect.top, rw, rh, scale(8), fill);
+        canvas.stroke_round(rect.left, rect.top, rw, rh, scale(8), edge, pen(1));
     }
+    SetTextColor(dc, ink);
     let label = wide(&get_text(button));
     let align = if check || navigation {
         DT_LEFT
@@ -969,8 +1130,17 @@ unsafe fn draw_button(hwnd: HWND, id: i32, draw: &NMCUSTOMDRAW, dialog: &Dialog)
     );
     if draw.uItemState & CDIS_FOCUS != 0 {
         let mut focus = draw.rc;
-        InflateRect(&mut focus, -scale(3), -scale(3));
-        DrawFocusRect(dc, &focus);
+        InflateRect(&mut focus, -scale(2), -scale(2));
+        let focus_color = if swatch { ink } else { colors.accent };
+        canvas.stroke_round(
+            focus.left,
+            focus.top,
+            focus.right - focus.left,
+            focus.bottom - focus.top,
+            scale(6),
+            focus_color,
+            pen(1),
+        );
     }
     RestoreDC(dc, state);
 }
@@ -1048,7 +1218,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     };
     match msg {
         WM_ERASEBKGND => {
-            paint_background(hwnd, wp as HDC, dialog.palette());
+            paint_background(hwnd, wp as HDC, &dialog.palette());
             SetWindowLongPtrW(hwnd, DWLP_MSGRESULT as i32, 1);
             1
         }
@@ -1067,6 +1237,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             match id {
                 APPEARANCE..=LIST_SETTINGS => change_page(hwnd, dialog, id),
                 THEME_SYSTEM..=THEME_DARK => apply_theme(hwnd, dialog),
+                STYLE_FIRST..=STYLE_LAST => apply_style(hwnd, dialog),
                 PAGE_SIZE if matches!((wp >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
                     let mut edge = control_rect(hwnd, PAGE_SIZE);
                     InflateRect(&mut edge, 1, 1);
@@ -1101,20 +1272,14 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let dc = wp as HDC;
             let colors = dialog.palette();
             let id = GetDlgCtrlID(lp as HWND);
-            let age = match id {
-                125 => Some(ModifiedAge::LastTenMinutes),
-                126 => Some(ModifiedAge::LastHour),
-                127 => Some(ModifiedAge::LastDay),
-                _ => None,
-            };
-            if let Some(age) = age {
+            if matches!(id, 125..=127 | RANK_NEWEST..=RANK_OLDEST) {
                 let dark = dialog.dark.get();
-                let bg = if checked(hwnd, HIGHLIGHT_OFF) {
-                    list::background(dark)
-                } else if checked(hwnd, HIGHLIGHT_RANK) {
-                    list::relative_row_background([5, 3, 0][(id - 125) as usize], dark)
-                } else {
-                    list::recent_row_background(age, dark)
+                let style = dialog.style.get();
+                let bg = match id {
+                    125 => list::recent_row_background_styled(ModifiedAge::LastTenMinutes, dark, style),
+                    126 => list::recent_row_background_styled(ModifiedAge::LastHour, dark, style),
+                    127 => list::recent_row_background_styled(ModifiedAge::LastDay, dark, style),
+                    _ => list::relative_row_background_styled((RANK_OLDEST - id) as u8, dark, style),
                 };
                 SetTextColor(dc, list::foreground(dark));
                 SetBkColor(dc, bg);
@@ -1123,7 +1288,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             SetTextColor(
                 dc,
-                if matches!(id, 128..=131 | 142 | SORT_NOTE | HIGHLIGHT_NOTE) {
+                if matches!(id, 128..=131 | 142 | 149 | SORT_NOTE | HIGHLIGHT_NOTE) {
                     colors.muted
                 } else {
                     colors.ink
@@ -1152,8 +1317,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let id = notification.idFrom as i32;
             if draw.dwDrawStage != CDDS_PREPAINT
                 || !matches!(id, IDOK | IDCANCEL | APPEARANCE..=LIST_SETTINGS | THEME_SYSTEM..=SIDEBAR
-                    | MODIFIED..=SEARCH_SUBFOLDERS | TOOLBAR_BOTTOM..=LIST_END_SPACE
-                    | EXTENSION..=ATTRIBUTES | ASCENDING..=DESCENDING | HIGHLIGHT_OFF..=HIGHLIGHT_RANK)
+                    | MODIFIED..=SEARCH_SUBFOLDERS | TOOLBAR_BOTTOM..=LIST_END_SPACE | SHOW_HIDDEN | ZEBRA
+                    | EXTENSION..=ATTRIBUTES | ASCENDING..=DESCENDING | HIGHLIGHT_OFF..=HIGHLIGHT_RANK
+                    | STYLE_FIRST..=STYLE_LAST)
             {
                 return 0;
             }
@@ -1206,7 +1372,7 @@ mod tests {
         let mut client = RECT::default();
         GetClientRect(hwnd, &mut client);
         let mut visible = Vec::new();
-        for id in (APPEARANCE..=HIGHLIGHT_NOTE).chain([IDOK, IDCANCEL]) {
+        for id in (APPEARANCE..=STYLE_LAST).chain([IDOK, IDCANCEL]) {
             let control = GetDlgItem(hwnd, id);
             if control.is_null() || GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
                 continue;
@@ -1285,14 +1451,23 @@ mod tests {
             );
             SendMessageW(hwnd, WM_COMMAND, APPEARANCE as _, get(APPEARANCE) as _);
             assert!(!visible(HIGHLIGHT_RANK) && !visible(MENU_LIST));
-            assert!(visible(TOOLBAR_TOP) && checked(hwnd, TOOLBAR_BOTTOM));
+            assert!(visible(TOOLBAR_TOP) && checked(hwnd, TOOLBAR_TOP));
             SendMessageW(get(TOOLBAR_TOP), BM_CLICK, 0, 0);
             assert!(!capture_settings(hwnd, &dialog).unwrap().toolbar_at_bottom);
             assert!(checked(hwnd, THEME_DARK));
             SendMessageW(get(TOOLBAR_BOTTOM), BM_CLICK, 0, 0);
             assert!(capture_settings(hwnd, &dialog).unwrap().toolbar_at_bottom);
+            assert!(visible(SHOW_HIDDEN) && visible(ZEBRA));
+            assert!(checked(hwnd, SHOW_HIDDEN) && !checked(hwnd, ZEBRA));
+            SendMessageW(get(SHOW_HIDDEN), BM_CLICK, 0, 0);
+            SendMessageW(get(ZEBRA), BM_CLICK, 0, 0);
+            let toggled = capture_settings(hwnd, &dialog).unwrap();
+            assert!(!toggled.show_hidden_files && toggled.zebra_rows);
+            SendMessageW(get(SHOW_HIDDEN), BM_CLICK, 0, 0);
+            SendMessageW(get(ZEBRA), BM_CLICK, 0, 0);
             SendMessageW(get(LIST_SETTINGS), BM_CLICK, 0, 0);
             assert!(visible(HIGHLIGHT_RANK) && !visible(TOOLBAR_BOTTOM));
+            assert!(!visible(SHOW_HIDDEN) && !visible(ZEBRA));
             assert!(visible(LIST_END_SPACE) && checked(hwnd, LIST_END_SPACE));
             SendMessageW(get(LIST_END_SPACE), BM_CLICK, 0, 0);
             assert!(!capture_settings(hwnd, &dialog).unwrap().list_end_space);
@@ -1320,15 +1495,19 @@ mod tests {
                     let next = capture_settings(hwnd, &dialog).unwrap();
                     assert_eq!(next.relative_recency, mode == HIGHLIGHT_RANK);
                     assert_eq!(next.highlight_recent_rows, mode != HIGHLIGHT_OFF);
-                    assert_eq!(visible(125), mode != HIGHLIGHT_OFF);
-                    SendMessageW(hwnd, WM_CTLCOLORSTATIC, dc as _, get(125) as _);
-                    let expected = match mode {
-                        HIGHLIGHT_TIME => list::recent_row_background(ModifiedAge::LastTenMinutes, dark),
-                        HIGHLIGHT_RANK => list::relative_row_background(5, dark),
-                        _ => list::background(dark),
-                    };
-                    assert_eq!(GetBkColor(dc), expected);
-                    assert_eq!(GetTextColor(dc), list::foreground(dark));
+                    assert_eq!(visible(125), mode == HIGHLIGHT_TIME);
+                    if mode == HIGHLIGHT_TIME {
+                        SendMessageW(hwnd, WM_CTLCOLORSTATIC, dc as _, get(125) as _);
+                        assert_eq!(GetBkColor(dc), list::recent_row_background(ModifiedAge::LastTenMinutes, dark));
+                    }
+                    for id in RANK_NEWEST..=RANK_OLDEST {
+                        assert_eq!(visible(id), mode == HIGHLIGHT_RANK);
+                        if mode == HIGHLIGHT_RANK {
+                            SendMessageW(hwnd, WM_CTLCOLORSTATIC, dc as _, get(id) as _);
+                            assert_eq!(GetBkColor(dc), list::relative_row_background((RANK_OLDEST - id) as u8, dark));
+                            assert_eq!(GetTextColor(dc), list::foreground(dark));
+                        }
+                    }
                     assert_page_layout(hwnd);
                 }
             }
@@ -1338,10 +1517,79 @@ mod tests {
     }
 
     #[test]
+    fn toggle_switches_and_radios_render_modern_glyphs() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            });
+            let original = Settings {
+                theme: ThemeMode::Dark,
+                ..Settings::default()
+            };
+            let dialog = Dialog::new(&original);
+            let hwnd = CreateDialogParamW(
+                GetModuleHandleW(null()),
+                SETTINGS_DIALOG as _,
+                null_mut(),
+                Some(dialog_proc),
+                &dialog as *const Dialog as isize,
+            );
+            assert!(!hwnd.is_null());
+            SendMessageW(hwnd, WM_COMMAND, APPEARANCE as _, GetDlgItem(hwnd, APPEARANCE) as _);
+            let colors = dialog.palette();
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let scale = |v: i32| (v * dpi + 48) / 96;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, client.right, client.bottom);
+            let old = SelectObject(dc, bmp);
+            let paint = |id: i32| {
+                let mut draw: NMCUSTOMDRAW = std::mem::zeroed();
+                draw.hdr.hwndFrom = GetDlgItem(hwnd, id);
+                draw.hdr.idFrom = id as usize;
+                draw.hdc = dc;
+                draw.rc = control_rect(hwnd, id);
+                draw_button(hwnd, id, &draw, &dialog);
+                draw.rc
+            };
+            let w = scale(28);
+            let h = scale(15);
+            let knob = h - scale(4);
+            assert!(checked(hwnd, SHOW_HIDDEN) && !checked(hwnd, ZEBRA));
+            let on = paint(SHOW_HIDDEN);
+            let x = on.left + scale(2);
+            let cy = (on.top + on.bottom) / 2;
+            assert_eq!(GetPixel(dc, x + scale(5), cy), colors.accent);
+            assert_eq!(GetPixel(dc, x + w - scale(2) - knob / 2, cy), colors.paper);
+            let off = paint(ZEBRA);
+            let x2 = off.left + scale(2);
+            let cy2 = (off.top + off.bottom) / 2;
+            assert_eq!(GetPixel(dc, x2 + scale(2) + knob / 2, cy2), colors.control_edge);
+            assert_eq!(GetPixel(dc, x2 + w - scale(5), cy2), colors.surface);
+            let radio = paint(TOOLBAR_TOP);
+            let size = scale(15);
+            let rx = radio.left + scale(2);
+            let ry = (radio.top + radio.bottom - size) / 2;
+            assert_eq!(GetPixel(dc, rx + size / 2, ry + scale(2)), colors.accent);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
     fn saved_preferences_round_trip_and_recover_independently_from_bad_entries() {
         let prefs = Settings {
             theme: ThemeMode::Dark,
+            style: ColorStyle::Plum,
             toolbar_at_bottom: false,
+            show_hidden_files: false,
+            zebra_rows: true,
             page_size: 27,
             list_end_space: false,
             search_subfolders: false,
@@ -1380,7 +1628,9 @@ mod tests {
             0
         );
         let old = Settings::decode("theme=light\npage_size=0\nsidebar=false\nsize=x\nfuture=v2");
-        assert!(old.toolbar_at_bottom);
+        assert!(!old.toolbar_at_bottom);
+        assert!(old.show_hidden_files);
+        assert!(!old.zebra_rows);
         assert_eq!(
             old,
             Settings {
@@ -1392,5 +1642,132 @@ mod tests {
         assert_eq!(page_size("1"), Some(1));
         assert_eq!(page_size("500"), Some(500));
         assert_eq!(page_size("501"), None);
+    }
+
+    #[test]
+    fn color_style_round_trips_and_merges() {
+        for &style in crate::chrome::STYLES.iter() {
+            let prefs = Settings { style, ..Settings::default() };
+            assert_eq!(Settings::decode(&prefs.encode()).style, style);
+        }
+        assert_eq!(Settings::decode("style=99").style, ColorStyle::Celadon);
+        assert_eq!(Settings::decode("style=abc").style, ColorStyle::Celadon);
+        assert_eq!(Settings::decode("").style, ColorStyle::Celadon);
+        let base = Settings { style: ColorStyle::Forest, ..Settings::default() };
+        let original = Settings::default();
+        let edited = Settings { style: ColorStyle::Rose, ..Settings::default() };
+        assert_eq!(base.clone().merge_edits(&original, edited).style, ColorStyle::Rose);
+        let untouched = Settings::default();
+        assert_eq!(base.merge_edits(&original, untouched).style, ColorStyle::Forest);
+    }
+
+    #[test]
+    fn style_picker_previews_recency_and_capture() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            });
+            let original = Settings { theme: ThemeMode::Light, ..Settings::default() };
+            let dialog = Dialog::new(&original);
+            let hwnd = CreateDialogParamW(
+                GetModuleHandleW(null()),
+                SETTINGS_DIALOG as _,
+                null_mut(),
+                Some(dialog_proc),
+                &dialog as *const Dialog as isize,
+            );
+            assert!(!hwnd.is_null());
+            let get = |id| GetDlgItem(hwnd, id);
+            SendMessageW(hwnd, WM_COMMAND, APPEARANCE as _, get(APPEARANCE) as _);
+            for (index, &style) in crate::chrome::STYLES.iter().enumerate() {
+                assert_eq!(get_text(get(STYLE_FIRST + index as i32)), style.label());
+            }
+            assert!(checked(hwnd, STYLE_FIRST));
+            let dc = CreateCompatibleDC(null_mut());
+            for (index, &style) in crate::chrome::STYLES.iter().enumerate() {
+                let id = STYLE_FIRST + index as i32;
+                SendMessageW(get(id), BM_CLICK, 0, 0);
+                assert!(checked(hwnd, id));
+                assert_eq!(dialog.style.get(), style);
+                assert_eq!(capture_settings(hwnd, &dialog).unwrap().style, style);
+                SendMessageW(hwnd, WM_COMMAND, LIST_SETTINGS as _, get(LIST_SETTINGS) as _);
+                SendMessageW(get(HIGHLIGHT_TIME), BM_CLICK, 0, 0);
+                SendMessageW(hwnd, WM_CTLCOLORSTATIC, dc as _, get(125) as _);
+                assert_eq!(
+                    GetBkColor(dc),
+                    list::recent_row_background_styled(ModifiedAge::LastTenMinutes, false, style)
+                );
+                SendMessageW(get(HIGHLIGHT_RANK), BM_CLICK, 0, 0);
+                for rank in RANK_NEWEST..=RANK_OLDEST {
+                    SendMessageW(hwnd, WM_CTLCOLORSTATIC, dc as _, get(rank) as _);
+                    assert_eq!(
+                        GetBkColor(dc),
+                        list::relative_row_background_styled((RANK_OLDEST - rank) as u8, false, style)
+                    );
+                }
+                assert_page_layout(hwnd);
+                SendMessageW(hwnd, WM_COMMAND, APPEARANCE as _, get(APPEARANCE) as _);
+            }
+            DeleteDC(dc);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn controls_are_anti_aliased() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            });
+            let original = Settings { theme: ThemeMode::Light, ..Settings::default() };
+            let dialog = Dialog::new(&original);
+            let hwnd = CreateDialogParamW(
+                GetModuleHandleW(null()),
+                SETTINGS_DIALOG as _,
+                null_mut(),
+                Some(dialog_proc),
+                &dialog as *const Dialog as isize,
+            );
+            assert!(!hwnd.is_null());
+            SendMessageW(hwnd, WM_COMMAND, APPEARANCE as _, GetDlgItem(hwnd, APPEARANCE) as _);
+            let colors = dialog.palette();
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let scale = |v: i32| (v * dpi + 48) / 96;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, client.right, client.bottom);
+            let old = SelectObject(dc, bmp);
+            let mut draw: NMCUSTOMDRAW = std::mem::zeroed();
+            draw.hdr.hwndFrom = GetDlgItem(hwnd, TOOLBAR_TOP);
+            draw.hdr.idFrom = TOOLBAR_TOP as usize;
+            draw.hdc = dc;
+            draw.rc = control_rect(hwnd, TOOLBAR_TOP);
+            draw_button(hwnd, TOOLBAR_TOP, &draw, &dialog);
+            let size = scale(15);
+            let rx = draw.rc.left + scale(2);
+            let ry = (draw.rc.top + draw.rc.bottom - size) / 2;
+            let mut tones = std::collections::HashSet::new();
+            for y in ry..ry + size {
+                for x in rx..rx + size {
+                    tones.insert(GetPixel(dc, x, y));
+                }
+            }
+            assert!(
+                tones.len() > 4,
+                "expected anti-aliased edge tones, got {} flat colors",
+                tones.len()
+            );
+            assert!(tones.contains(&colors.accent));
+            assert!(tones.contains(&colors.paper));
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            DestroyWindow(hwnd);
+        }
     }
 }

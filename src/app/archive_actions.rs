@@ -84,7 +84,7 @@ pub(super) fn wait_for_jobs() {
     }
     clipboard::shutdown();
 }
-pub(super) unsafe fn finish(hwnd: HWND) {
+pub(super) unsafe fn finish() {
     let replies = JOBS.with_borrow(|j| j.rx.try_iter().collect::<Vec<_>>());
     for (pane, result) in replies {
         state(|a| {
@@ -93,7 +93,10 @@ pub(super) unsafe fn finish(hwnd: HWND) {
         });
         let result = match result {
             Ok(Complete::Export(export)) => clipboard::finished(&export),
-            Ok(Complete::Open(path)) => shell::open(hwnd as _, &path),
+            Ok(Complete::Open(path)) => {
+                open_shell_file(pane, path);
+                Ok(())
+            }
             Ok(Complete::Copied(origin)) => {
                 refresh_menu_origin(pane, &origin);
                 Ok(())
@@ -276,7 +279,8 @@ pub(super) unsafe fn open_path(i: usize, path: PathBuf, dir: bool) {
         });
         Ok(())
     } else {
-        shell::open(hwnd as _, &path)
+        open_shell_file(i, path);
+        Ok(())
     };
     if let Err(e) = result {
         alert(&e);

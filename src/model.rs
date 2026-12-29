@@ -224,6 +224,16 @@ impl Entry {
     }
 }
 
+/// Hidden and protected operating-system items share the same opt-out toggle.
+pub fn is_hidden(entry: &Entry) -> bool {
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    entry
+        .details
+        .attributes
+        .is_some_and(|attributes| attributes & (HIDDEN | SYSTEM) != 0)
+}
+
 fn directory_attribute(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -742,6 +752,20 @@ mod tests {
         assert_eq!(tab.trail(), None);
         assert!(tab.back());
         assert_eq!(tab.trail(), Some(leaf));
+    }
+
+    #[test]
+    fn hidden_and_system_items_are_flagged_while_normal_and_unknown_stay_visible() {
+        let mut normal = entry("normal.txt".into(), false, None, None);
+        assert!(!is_hidden(&normal));
+        normal.details.attributes = Some(0x20);
+        assert!(!is_hidden(&normal));
+        normal.details.attributes = Some(0x2);
+        assert!(is_hidden(&normal));
+        normal.details.attributes = Some(0x4);
+        assert!(is_hidden(&normal));
+        normal.details.attributes = Some(0x2 | 0x4 | 0x10);
+        assert!(is_hidden(&normal));
     }
 
     #[test]

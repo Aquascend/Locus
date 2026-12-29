@@ -15,7 +15,12 @@ const HAS_TIME: u8 = 4;
 const HAS_CREATED: u8 = 8;
 const HAS_ACCESSED: u8 = 16;
 const HAS_ATTRIBUTES: u8 = 32;
+// Legacy pages always showed hidden items. The page size is at most 500.
+const HIDDEN_FILTERED: u32 = 1 << 31;
 const TICKS_PER_SECOND: u64 = 10_000_000;
+// Tags 0 and 1 belonged to the files-only ranking in 0.4.3.
+const EMPTY_ITEM_RANKS: u8 = 2;
+const ITEM_RANKS: u8 = 3;
 
 // A preview is the last displayed page. Its old directory watch cannot survive
 // a restart, so the normal loader must still verify it when the tab is shown.
@@ -24,6 +29,7 @@ pub struct Preview {
     pub entries: Arc<Vec<Entry>>,
     pub total: usize,
     pub page_size: usize,
+    pub show_hidden: bool,
     pub(crate) recency: Option<RecencyScale>,
 }
 
@@ -56,7 +62,8 @@ impl Preview {
         }
         let epoch = windows_epoch()?;
         let mut out = Writer::default();
-        out.u32(self.page_size as u32);
+        let flags = if self.show_hidden { 0 } else { HIDDEN_FILTERED };
+        out.u32(self.page_size as u32 | flags);
         out.u64(self.total as u64);
         for row in self.entries.iter() {
             if row.path.parent() != Some(folder) || (row.directory && row.size.is_some()) {
@@ -91,12 +98,14 @@ impl Preview {
             }
         }
         if let Some(scale) = self.recency {
-            out.u8(u8::from(scale.oldest.is_some()));
             if let Some(oldest) = scale.oldest {
+                out.u8(ITEM_RANKS);
                 out.u64(ticks(epoch, oldest)?);
                 for cutoff in scale.cutoffs {
                     out.u64(ticks(epoch, cutoff)?);
                 }
+            } else {
+                out.u8(EMPTY_ITEM_RANKS);
             }
         }
         (out.bytes.len() <= MAX_PREVIEW_BYTES).then_some(out.bytes)
@@ -107,7 +116,9 @@ impl Preview {
             return None;
         }
         let mut input = Reader::new(bytes);
-        let page_size = input.u32()? as usize;
+        let header = input.u32()?;
+        let show_hidden = header & HIDDEN_FILTERED == 0;
+        let page_size = (header & !HIDDEN_FILTERED) as usize;
         let total = usize::try_from(input.u64()?).ok()?;
         let count = page_len(total, page_size, page)?;
         let epoch = windows_epoch()?;
@@ -155,10 +166,17 @@ impl Preview {
         let recency = if input.is_empty() {
             None
         } else {
-            let mut scale = RecencyScale::default();
             match input.u8()? {
-                0 => {}
+                // The saved rows can be displayed immediately, but files-only
+                // thresholds cannot be used to rank all items in the folder.
+                0 => None,
                 1 => {
+                    input.bytes(6 * size_of::<u64>())?;
+                    None
+                }
+                EMPTY_ITEM_RANKS => Some(RecencyScale::default()),
+                ITEM_RANKS => {
+                    let mut scale = RecencyScale::default();
                     let oldest = time_from_ticks(epoch, input.u64()?)?;
                     scale.oldest = Some(oldest);
                     let mut previous = None;
@@ -169,15 +187,16 @@ impl Preview {
                         }
                         previous = Some(*cutoff);
                     }
+                    Some(scale)
                 }
                 _ => return None,
             }
-            Some(scale)
         };
         input.is_empty().then(|| Self {
             entries: Arc::new(rows),
             total,
             page_size,
+            show_hidden,
             recency,
         })
     }
@@ -206,6 +225,7 @@ mod tests {
             ]),
             total: 5,
             page_size: 3,
+            show_hidden: false,
             recency: Some(RecencyScale {
                 oldest: Some(modified),
                 cutoffs: [UNIX_EPOCH; 5],
@@ -214,6 +234,7 @@ mod tests {
         let bytes = preview.encode(folder, 1).unwrap();
         let decoded = Preview::decode(&bytes, folder, 1).unwrap();
         assert_eq!((decoded.total, decoded.page_size), (5, 3));
+        assert!(!decoded.show_hidden);
         assert_eq!(decoded.recency, preview.recency);
         for (before, after) in preview.entries.iter().zip(decoded.entries.iter()) {
             assert_eq!(before.path, after.path);
@@ -251,7 +272,51 @@ mod tests {
         old.u8(HAS_SIZE);
         old.u64(42);
         let preview = Preview::decode(&old.bytes, folder, 0).unwrap();
+        assert!(preview.show_hidden);
         assert_eq!(preview.entries[0].size, Some(42));
         assert_eq!(preview.entries[0].details, model::FileDetails::default());
+    }
+
+    #[test]
+    fn files_only_rank_cache_is_ignored_without_dropping_the_saved_page() {
+        let folder = Path::new(r"Z:\old_session");
+        let mut old = Writer::default();
+        old.u32(2);
+        old.u64(4);
+        old.os_str("archive".as_ref()).unwrap();
+        old.u8(DIRECTORY | HAS_TIME);
+        old.u64(126_000_000_000_000_000);
+        old.os_str("report".as_ref()).unwrap();
+        old.u8(HAS_TIME);
+        old.u64(127_000_000_000_000_000);
+        let rows_len = old.bytes.len();
+        for has_scale in [false, true] {
+            old.bytes.truncate(rows_len);
+            old.u8(u8::from(has_scale));
+            if has_scale {
+                old.u64(100_000_000_000_000_000);
+                for cutoff in (1..=5).rev() {
+                    old.u64(110_000_000_000_000_000 + cutoff);
+                }
+            }
+            let saved = Preview::decode(&old.bytes, folder, 1).unwrap();
+            assert_eq!((saved.total, saved.page_size), (4, 2));
+            assert!(saved.entries[0].directory);
+            assert_eq!(saved.entries[1].name, "report");
+            assert!(saved.entries.iter().all(|row| row.modified.is_some()));
+            assert_eq!(saved.recency, None);
+        }
+        let empty_scale = Preview {
+            entries: Arc::new(vec![]),
+            total: 0,
+            page_size: 100,
+            show_hidden: true,
+            recency: Some(RecencyScale::default()),
+        };
+        let encoded = empty_scale.encode(folder, 0).unwrap();
+        assert_eq!(
+            Preview::decode(&encoded, folder, 0).unwrap().recency,
+            empty_scale.recency
+        );
     }
 }

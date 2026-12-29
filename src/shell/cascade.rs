@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::{
 
 pub(crate) enum Pick {
     Locus(u32),
-    Extension(Result<(), String>),
+    Extension(Result<InvokeCall, String>),
 }
 
 struct Slot<'a> {
@@ -240,13 +240,12 @@ pub(crate) unsafe fn track(
     };
     let work = paths.first().and_then(|p| p.parent()).unwrap_or(directory);
     let offset = (chosen - slot.first) as usize;
-    Pick::Extension(invoke(
+    Pick::Extension(marshal_call(
         context,
-        owner,
+        offset,
         work,
-        PCSTR(offset as _),
-        PCWSTR(offset as _),
         Some(at),
+        modifier_mask(),
     ))
 }
 

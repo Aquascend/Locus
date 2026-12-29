@@ -1,4 +1,5 @@
 pub(crate) mod cascade;
+pub(crate) mod worker;
 use std::{
     io,
     os::windows::ffi::OsStrExt,
@@ -46,6 +47,53 @@ pub enum MenuAction {
     Rename,
     Open,
     Reveal,
+    Invoke(InvokeCall),
+}
+
+/// A Shell command captured on the UI thread and carried to the worker STA.
+/// The marshaled stream keeps the exact menu offsets, including verbs that
+/// third-party extensions never expose by name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvokeCall {
+    pub stream: isize,
+    pub offset: usize,
+    pub directory: PathBuf,
+    pub point: Option<(i32, i32)>,
+    pub modifiers: u32,
+}
+
+pub fn modifier_mask() -> u32 {
+    let mut mask = 0;
+    unsafe {
+        if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+            mask |= CMIC_MASK_CONTROL_DOWN;
+        }
+        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+            mask |= CMIC_MASK_SHIFT_DOWN;
+        }
+    }
+    mask
+}
+
+pub fn marshal_call(
+    context: &IContextMenu,
+    offset: usize,
+    directory: &Path,
+    point: Option<POINT>,
+    modifiers: u32,
+) -> Result<InvokeCall, String> {
+    use windows::Win32::System::Com::Marshal::CoMarshalInterThreadInterfaceInStream;
+    let stream = unsafe { CoMarshalInterThreadInterfaceInStream(&IContextMenu::IID, context) }
+        .map_err(|e| format!("无法转交此系统命令：{e}"))?;
+    // The worker releases the stream; this thread must not drop its reference.
+    let stream = std::mem::ManuallyDrop::new(stream);
+    Ok(InvokeCall {
+        stream: stream.as_raw() as isize,
+        offset,
+        directory: directory.to_owned(),
+        point: point.map(|p| (p.x, p.y)),
+        modifiers,
+    })
 }
 
 const FIRST_COMMAND: u32 = 1;
@@ -55,14 +103,7 @@ const REVEAL_COMMAND: u32 = LAST_COMMAND + 1;
 struct ClipboardText(HGLOBAL);
 
 impl ClipboardText {
-    unsafe fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
-        let mut text = Vec::new();
-        for (index, path) in paths.into_iter().enumerate() {
-            if index > 0 {
-                text.extend([u16::from(b'\r'), u16::from(b'\n')]);
-            }
-            text.extend(path.as_os_str().encode_wide());
-        }
+    unsafe fn from_utf16(mut text: Vec<u16>) -> io::Result<Self> {
         text.push(0);
         let handle = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(text.as_slice()));
         if handle.is_null() {
@@ -76,6 +117,26 @@ impl ClipboardText {
         ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
         GlobalUnlock(handle);
         Ok(block)
+    }
+    unsafe fn from_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
+        let mut text = Vec::new();
+        for (index, path) in paths.into_iter().enumerate() {
+            if index > 0 {
+                text.extend([u16::from(b'\r'), u16::from(b'\n')]);
+            }
+            text.extend(path.as_os_str().encode_wide());
+        }
+        Self::from_utf16(text)
+    }
+    unsafe fn from_names<'a>(paths: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
+        let mut text = Vec::new();
+        for (index, path) in paths.into_iter().enumerate() {
+            if index > 0 {
+                text.extend([u16::from(b'\r'), u16::from(b'\n')]);
+            }
+            text.extend(path.file_name().unwrap_or(path.as_os_str()).encode_wide());
+        }
+        Self::from_utf16(text)
     }
 }
 
@@ -107,12 +168,32 @@ unsafe fn copy_path_lines<'a>(
     owner: windows_sys::Win32::Foundation::HWND,
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), String> {
-    let failed = |error: io::Error| format!("无法复制路径（{error}）");
-    if owner.is_null() {
-        return Err("无法复制路径，窗口不可用".into());
-    }
     // Prepare all paths before opening or clearing the user's clipboard.
-    let text = ClipboardText::from_paths(paths).map_err(failed)?;
+    let text = ClipboardText::from_paths(paths).map_err(|e| format!("无法复制路径（{e}）"))?;
+    set_clipboard_text(owner, text, "路径")
+}
+
+pub unsafe fn copy_names_text(
+    owner: windows_sys::Win32::Foundation::HWND,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("没有可复制的名称".into());
+    }
+    let text = ClipboardText::from_names(paths.iter().map(PathBuf::as_path))
+        .map_err(|e| format!("无法复制名称（{e}）"))?;
+    set_clipboard_text(owner, text, "名称")
+}
+
+unsafe fn set_clipboard_text(
+    owner: windows_sys::Win32::Foundation::HWND,
+    text: ClipboardText,
+    label: &str,
+) -> Result<(), String> {
+    let failed = |error: io::Error| format!("无法复制{label}（{error}）");
+    if owner.is_null() {
+        return Err(format!("无法复制{label}，窗口不可用"));
+    }
     if OpenClipboard(owner) == 0 {
         return Err(failed(io::Error::last_os_error()));
     }
@@ -127,6 +208,30 @@ unsafe fn copy_path_lines<'a>(
         return Err(failed(io::Error::last_os_error()));
     }
     result
+}
+
+pub fn open_terminal(directory: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let dir = directory.to_string_lossy().into_owned();
+    // Prefer Windows Terminal; fall back to a PowerShell console in the same folder.
+    let terminal = std::process::Command::new("wt.exe")
+        .arg("-d")
+        .arg(directory)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn();
+    if terminal.is_ok() {
+        return Ok(());
+    }
+    std::process::Command::new("powershell.exe")
+        .arg("-NoExit")
+        .arg("-Command")
+        .arg(format!("Set-Location -LiteralPath '{}'", dir.replace('\'', "''")))
+        .current_dir(directory)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法打开终端（{e}）"))
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -561,6 +666,19 @@ pub unsafe fn context_menu(
             _ => {}
         }
         let working_dir = paths.first().and_then(|p| p.parent()).unwrap_or(directory);
+        // Cross-directory selections ride a temporary ExplorerBrowser that
+        // dies with this menu; only self-contained contexts may travel.
+        if menu._results.is_none() {
+            if let Ok(call) = marshal_call(
+                context,
+                offset,
+                working_dir,
+                Some(POINT { x, y }),
+                modifier_mask(),
+            ) {
+                return Ok(MenuAction::Invoke(call));
+            }
+        }
         invoke(
             context,
             owner,
@@ -568,9 +686,25 @@ pub unsafe fn context_menu(
             PCSTR(offset as _),
             PCWSTR(offset as _),
             Some(POINT { x, y }),
+            modifier_mask(),
         )?;
         Ok(MenuAction::Changed)
     }
+}
+
+fn check_paste_sequence(queued: u32, current: u32) -> Result<(), String> {
+    if queued == 0 || queued != current {
+        return Err("剪贴板已更改或不可用，已取消粘贴。请重新复制后再试。".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_paste_requires_the_original_clipboard() {
+    assert!(check_paste_sequence(42, 42).is_ok());
+    assert!(check_paste_sequence(42, 43).is_err());
+    assert!(check_paste_sequence(0, 0).is_err());
+    assert!(check_paste_sequence(42, 0).is_err());
 }
 
 /// Invoke a canonical Shell verb for the selection, or for the folder
@@ -583,12 +717,20 @@ pub unsafe fn verb(
     directory: &Path,
     paths: &[PathBuf],
     verb: &str,
+    modifiers: u32,
+    paste_sequence: Option<u32>,
 ) -> Result<(), String> {
     let owner = HWND(hwnd as _);
     let ansi = std::ffi::CString::new(verb).map_err(|e| e.to_string())?;
     let unicode: Vec<_> = verb.encode_utf16().chain(Some(0)).collect();
     let menu = build_menu(owner, directory, paths, true)?;
     let working_dir = paths.first().and_then(|p| p.parent()).unwrap_or(directory);
+    // Building the menu may itself run slow third-party shell extensions.
+    if let Some(queued) = paste_sequence {
+        check_paste_sequence(queued, unsafe {
+            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        })?;
+    }
     unsafe {
         invoke(
             &menu.context,
@@ -597,6 +739,7 @@ pub unsafe fn verb(
             PCSTR(ansi.as_ptr().cast()),
             PCWSTR(unicode.as_ptr()),
             None,
+            modifiers,
         )
     }
 }
@@ -608,18 +751,13 @@ unsafe fn invoke(
     ansi: PCSTR,
     unicode: PCWSTR,
     position: Option<POINT>,
+    modifiers: u32,
 ) -> Result<(), String> {
     let working_dir = wide(directory);
     unsafe {
-        let mut mask = SEE_MASK_UNICODE;
+        let mut mask = SEE_MASK_UNICODE | modifiers;
         if position.is_some() {
             mask |= CMIC_MASK_PTINVOKE;
-        }
-        if position.is_some() && GetKeyState(VK_CONTROL.0 as i32) < 0 {
-            mask |= CMIC_MASK_CONTROL_DOWN;
-        }
-        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
-            mask |= CMIC_MASK_SHIFT_DOWN;
         }
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,

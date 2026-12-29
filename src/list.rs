@@ -52,6 +52,7 @@ struct ListPage {
     drop_row: Option<usize>,
     dark: bool,
     color_recent: bool,
+    zebra: bool,
     end_space: bool,
     inset: i32,
     resizing: bool,
@@ -115,6 +116,7 @@ pub unsafe fn render_notification(lp: LPARAM) -> Option<LRESULT> {
             SystemTime::now(),
             page.dark,
             page.color_recent,
+            page.zebra,
             page.recency.as_ref(),
             page.drop_row,
         ),
@@ -271,29 +273,40 @@ pub fn foreground(dark: bool) -> COLORREF {
 }
 
 pub(crate) fn recent_row_background(age: ModifiedAge, dark: bool) -> COLORREF {
-    match (age, dark) {
-        (ModifiedAge::LastTenMinutes, false) => rgb(246, 216, 164),
-        (ModifiedAge::LastHour, false) => rgb(249, 232, 202),
-        (ModifiedAge::LastDay, false) => rgb(251, 245, 231),
-        (ModifiedAge::LastTenMinutes, true) => rgb(96, 74, 44),
-        (ModifiedAge::LastHour, true) => rgb(72, 60, 44),
-        (ModifiedAge::LastDay, true) => rgb(47, 45, 40),
-        (ModifiedAge::Other, _) => background(dark),
-    }
+    recent_row_background_styled(age, dark, crate::chrome::style())
+}
+
+pub(crate) fn recent_row_background_styled(
+    age: ModifiedAge,
+    dark: bool,
+    style: crate::chrome::ColorStyle,
+) -> COLORREF {
+    let level = match age {
+        ModifiedAge::LastTenMinutes => 5,
+        ModifiedAge::LastHour => 3,
+        ModifiedAge::LastDay => 2,
+        ModifiedAge::Other => 0,
+    };
+    crate::chrome::recency_background(style, dark, level)
 }
 
 pub(crate) fn relative_row_background(strength: u8, dark: bool) -> COLORREF {
-    match (strength, dark) {
-        (5, _) => recent_row_background(ModifiedAge::LastTenMinutes, dark),
-        (4, false) => rgb(248, 229, 193),
-        (3, false) => rgb(250, 239, 217),
-        (2, false) => rgb(252, 246, 235),
-        (1, false) => rgb(254, 251, 246),
-        (4, true) => rgb(74, 61, 44),
-        (3, true) => rgb(56, 52, 44),
-        (2, true) => rgb(44, 46, 44),
-        (1, true) => rgb(37, 42, 44),
-        _ => background(dark),
+    relative_row_background_styled(strength, dark, crate::chrome::style())
+}
+
+pub(crate) fn relative_row_background_styled(
+    strength: u8,
+    dark: bool,
+    style: crate::chrome::ColorStyle,
+) -> COLORREF {
+    crate::chrome::recency_background(style, dark, strength)
+}
+
+pub(crate) fn zebra_background(dark: bool) -> COLORREF {
+    if dark {
+        rgb(37, 44, 50)
+    } else {
+        rgb(246, 248, 250)
     }
 }
 
@@ -800,6 +813,10 @@ pub unsafe fn columns(
         let mut pages = pages.borrow_mut();
         let page = pages.entry(list).or_default();
         let old = std::mem::replace(&mut page.end_space, settings.list_end_space);
+        let zebra_changed = std::mem::replace(&mut page.zebra, settings.zebra_rows) != settings.zebra_rows;
+        if zebra_changed {
+            InvalidateRect(list, null(), 0);
+        }
         old != settings.list_end_space
     });
     if changed {
@@ -1056,6 +1073,7 @@ pub unsafe fn custom_draw(
     now: SystemTime,
     dark: bool,
     highlight_recent: bool,
+    zebra: bool,
     recency: Option<&RecencyScale>,
     drop_row: Option<usize>,
 ) -> isize {
@@ -1117,12 +1135,25 @@ pub unsafe fn custom_draw(
             colors.muted_line
         }
     } else {
-        let base = if !highlight_recent {
-            background(dark)
-        } else if let Some(scale) = recency {
-            relative_row_background(scale.strength(entry), dark)
+        let plain = if zebra && draw.dwItemSpec % 2 == 1 {
+            zebra_background(dark)
         } else {
-            recent_row_background(modified_age(entry.modified, now), dark)
+            background(dark)
+        };
+        let base = if !highlight_recent {
+            plain
+        } else {
+            let recent = if let Some(scale) = recency {
+                relative_row_background(scale.strength(entry), dark)
+            } else {
+                recent_row_background(modified_age(entry.modified, now), dark)
+            };
+            // Recency keeps its own hue; stripes only fill the neutral rows.
+            if recent == background(dark) {
+                plain
+            } else {
+                recent
+            }
         };
         match (hot, dark) {
             // The palette has room in each channel for these hover offsets.
@@ -1591,10 +1622,10 @@ mod tests {
                 PatBlt(dc, 0, 0, 180, 24, BLACKNESS);
                 let now = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
                 info.nmcd.dwDrawStage = CDDS_PREPAINT;
-                custom_draw(&mut info, &rows, now, dark, enabled, None, None);
+                custom_draw(&mut info, &rows, now, dark, enabled, false, None, None);
                 info.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
                 info.nmcd.uItemState = if hot { CDIS_HOT } else { 0 };
-                custom_draw(&mut info, &rows, now, dark, enabled, None, None);
+                custom_draw(&mut info, &rows, now, dark, enabled, false, None, None);
                 let color = GetPixel(dc, 2, 2);
                 assert_eq!(GetPixel(dc, 68, 2), color);
                 assert_eq!(GetPixel(dc, 177, 2), color);
@@ -1626,27 +1657,128 @@ mod tests {
                 assert_eq!(selected, sample(86400, dark, true, true));
             }
             clear_selection(list);
+            let stamp = |value| UNIX_EPOCH + std::time::Duration::from_secs(value);
             let scale = RecencyScale {
-                cutoffs: [UNIX_EPOCH; 5],
-                oldest: Some(UNIX_EPOCH - std::time::Duration::from_secs(1)),
+                cutoffs: std::array::from_fn(|i| stamp(5 - i as u64)),
+                oldest: Some(UNIX_EPOCH),
             };
+            let mut ranked_row = rows.clone();
             for dark in [false, true] {
                 let colors = Palette::new(dark);
                 let now = UNIX_EPOCH + std::time::Duration::from_secs(10 * 86_400);
                 info.nmcd.uItemState = 0;
-                custom_draw(&mut info, &rows, now, dark, true, Some(&scale), None);
-                assert_eq!(GetPixel(dc, 177, 2), relative_row_background(5, dark));
+                for level in 0..=5 {
+                    ranked_row[0].modified = Some(stamp(level));
+                    for is_folder in [false, true] {
+                        ranked_row[0].directory = is_folder;
+                        custom_draw(&mut info, &ranked_row, now, dark, true, false, Some(&scale), None);
+                        assert_eq!(GetPixel(dc, 177, 2), relative_row_background(level as u8, dark));
+                    }
+                }
                 select(list, 0);
-                custom_draw(&mut info, &rows, now, dark, true, Some(&scale), None);
+                custom_draw(&mut info, &ranked_row, now, dark, true, false, Some(&scale), None);
                 assert_ne!(GetPixel(dc, 177, 2), relative_row_background(5, dark));
                 clear_selection(list);
-                custom_draw(&mut info, &rows, now, dark, true, Some(&scale), Some(0));
+                custom_draw(&mut info, &ranked_row, now, dark, true, false, Some(&scale), Some(0));
                 assert_eq!(GetPixel(dc, 1, 12), colors.accent);
                 assert_eq!(GetPixel(dc, 177, 2), colors.tint);
                 assert!(selected(list).is_empty());
-                custom_draw(&mut info, &rows, UNIX_EPOCH, dark, true, None, None);
+                custom_draw(&mut info, &rows, UNIX_EPOCH, dark, true, false, None, None);
                 assert_ne!(GetPixel(dc, 1, 12), colors.accent);
             }
+            ROW_LAYOUT.with(|layout| layout.set(None));
+            SelectObject(dc, original);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            DestroyWindow(list);
+        }
+    }
+
+    #[test]
+    fn zebra_shades_alternate_neutral_rows_and_yields_to_recency_and_selection() {
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as _,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            });
+            let list = CreateWindowExW(
+                0,
+                WC_LISTVIEWW,
+                null(),
+                WS_POPUP | LVS_REPORT | LVS_OWNERDATA,
+                0,
+                0,
+                180,
+                64,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!list.is_null());
+            let column = LVCOLUMNW {
+                mask: LVCF_WIDTH | LVCF_SUBITEM,
+                cx: 160,
+                iSubItem: 0,
+                ..Default::default()
+            };
+            SendMessageW(list, LVM_INSERTCOLUMNW, 0, &column as *const _ as _);
+            let old = UNIX_EPOCH;
+            let rows: Vec<Entry> = (0..2)
+                .map(|n| Entry {
+                    path: format!("row{n}.txt").into(),
+                    details: Default::default(),
+                    name: format!("row{n}.txt"),
+                    directory: false,
+                    size: None,
+                    modified: Some(old),
+                    kind: String::new(),
+                })
+                .collect();
+            SendMessageW(list, LVM_SETITEMCOUNT, rows.len(), 0);
+            let screen = GetDC(list);
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, 180, 24);
+            ReleaseDC(list, screen);
+            let original = SelectObject(dc, bitmap);
+            let mut info = NMLVCUSTOMDRAW::default();
+            info.nmcd.hdr.hwndFrom = list;
+            info.nmcd.hdc = dc;
+            info.nmcd.rc = RECT { left: 0, top: 0, right: 180, bottom: 24 };
+            let now = UNIX_EPOCH + std::time::Duration::from_secs(10 * 86_400);
+            let paint = |info: &mut NMLVCUSTOMDRAW, index: usize, zebra: bool, highlight: bool| {
+                PatBlt(dc, 0, 0, 180, 24, BLACKNESS);
+                info.nmcd.dwItemSpec = index;
+                info.nmcd.uItemState = 0;
+                info.nmcd.dwDrawStage = CDDS_PREPAINT;
+                custom_draw(info, &rows, now, false, highlight, zebra, None, None);
+                info.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+                custom_draw(info, &rows, now, false, highlight, zebra, None, None);
+                GetPixel(dc, 90, 12)
+            };
+            clear_selection(list);
+            for dark in [false, true] {
+                assert_ne!(zebra_background(dark), background(dark));
+            }
+            assert_eq!(paint(&mut info, 0, true, false), background(false));
+            assert_eq!(paint(&mut info, 1, true, false), zebra_background(false));
+            assert_eq!(paint(&mut info, 0, false, false), background(false));
+            assert_eq!(paint(&mut info, 1, false, false), background(false));
+            // A freshly modified row keeps its recency hue instead of the stripe.
+            let mut fresh = rows.clone();
+            fresh[1].modified = Some(now);
+            info.nmcd.dwItemSpec = 1;
+            info.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            PatBlt(dc, 0, 0, 180, 24, BLACKNESS);
+            custom_draw(&mut info, &fresh, now, false, true, true, None, None);
+            assert_eq!(
+                GetPixel(dc, 90, 12),
+                recent_row_background(ModifiedAge::LastTenMinutes, false)
+            );
+            // Selection overrides the stripe entirely.
+            select(list, 1);
+            assert_ne!(paint(&mut info, 1, true, false), zebra_background(false));
+            clear_selection(list);
             ROW_LAYOUT.with(|layout| layout.set(None));
             SelectObject(dc, original);
             DeleteObject(bitmap);

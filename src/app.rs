@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::{
     core::{w, GUID},
@@ -433,6 +433,10 @@ pub struct App {
     tips: HWND,
     tips_dpi: u32,
     renames: Renames,
+    shell_worker: shell::worker::Worker,
+    session_saver: session::Saver,
+    session_saved_sig: u64,
+    session_pending: Option<(u64, Instant)>,
     file_change_ticket: u64,
     undo_record: Option<file_actions::UndoRecord>,
     tip_text: Vec<u16>,
@@ -481,6 +485,7 @@ impl App {
     unsafe fn new(hwnd: HWND, initial: PathBuf) -> Self {
         let settings = Settings::load();
         let dark = settings.is_dark();
+        crate::chrome::set_style(settings.style);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let fonts = Fonts::new(dpi);
         let mut places = Vec::new();
@@ -647,6 +652,10 @@ impl App {
             tips,
             tips_dpi: dpi,
             renames: Renames::new(hwnd as isize),
+            shell_worker: shell::worker::Worker::new(hwnd as isize),
+            session_saver: session::Saver::new(),
+            session_saved_sig: 0,
+            session_pending: None,
             file_change_ticket: 0,
             undo_record: None,
             tip_text: vec![],
@@ -942,6 +951,14 @@ impl App {
         }
     }
     unsafe fn refresh(&mut self, i: usize, mode: Refresh) {
+        if mode == Refresh::Navigate
+            && self
+                .menu_rename
+                .as_ref()
+                .is_some_and(|(pane, _, _)| *pane == i)
+        {
+            self.menu_rename = None;
+        }
         let p = &mut self.panes[i];
         let sort_page = (p.page, p.key, p.desc);
         let tab = p.current_mut();
@@ -1028,6 +1045,7 @@ impl App {
                             recency: p.recency,
                             total: p.total,
                             page_size: self.settings.page_size,
+                            show_hidden: self.settings.show_hidden_files,
                         })
                     });
                     let tab = p.current_mut();
@@ -1054,6 +1072,16 @@ impl App {
             self.invalidate_footer(i);
             if redirected {
                 InvalidateRect(self.hwnd, null(), 0);
+            }
+            // A freshly created item only enters the list once this load lands;
+            // defer its edit-label until the row actually exists.
+            if let Some((pane, location, path)) = &self.menu_rename {
+                if *pane == i
+                    && self.panes[i].location() == location
+                    && self.panes[i].entries.iter().any(|e| &e.path == path)
+                {
+                    PostMessageW(self.hwnd, RENAME_ITEM, 0, 0);
+                }
             }
         }
     }
@@ -1289,7 +1317,9 @@ impl App {
         }
         let size_changed = next.page_size != self.settings.page_size;
         let scope_changed = next.search_subfolders != self.settings.search_subfolders;
+        let hidden_changed = next.show_hidden_files != self.settings.show_hidden_files;
         let colors_changed = next.highlight_recent_rows != self.settings.highlight_recent_rows;
+        let style_changed = next.style != self.settings.style;
         let ranked = next.highlight_recent_rows && next.relative_recency;
         let rank_changed =
             ranked != (self.settings.highlight_recent_rows && self.settings.relative_recency);
@@ -1300,7 +1330,7 @@ impl App {
             self.set_toolbar_position(next.toolbar_at_bottom);
         }
         self.settings = next;
-        if self.settings.is_dark() != self.dark {
+        if self.settings.is_dark() != self.dark || style_changed {
             self.apply_theme();
         } else if colors_changed {
             for p in &self.panes {
@@ -1310,6 +1340,13 @@ impl App {
         self.align();
         for i in 0..self.panes.len() {
             let pane = &mut self.panes[i];
+            if hidden_changed {
+                // Background tabs can restore watched rows without asking the loader.
+                for tab in pane.tabs.iter_mut().chain(pane.dock_view.iter_mut()) {
+                    tab.saved_folder = None;
+                    tab.preview = None;
+                }
+            }
             let rank_folder = rank_changed && !pane.location().is_search();
             if rank_folder {
                 pane.set_recency(ranked.then(RecencyScale::default));
@@ -1319,10 +1356,29 @@ impl App {
             if reset_page {
                 pane.page = 0;
             }
-            if reset_page || (rank_folder && ranked) || (search_fields_added && pane.location().is_search()) {
+            let hidden_reload = hidden_changed
+                && (!pane.location().is_search()
+                    || pane.archive_source.is_some()
+                    || (pane.pending && matches!(pane.location(), Location::LocalSearch { .. })));
+            let reload = reset_page
+                || (rank_folder && ranked)
+                || (search_fields_added && pane.location().is_search())
+                || hidden_reload;
+            if reload {
                 if i < self.count {
-                    self.refresh(i, if reset_page { Refresh::Navigate } else { Refresh::Update });
+                    let mode = if reset_page {
+                        Refresh::Navigate
+                    } else if hidden_reload {
+                        Refresh::Force
+                    } else {
+                        Refresh::Update
+                    };
+                    self.refresh(i, mode);
                 } else {
+                    if hidden_reload && pane.pending {
+                        pane.generation = pane.worker.cancel();
+                        pane.pending = false;
+                    }
                     let tab = &mut pane.tabs[pane.tab];
                     tab.page = pane.page;
                     tab.preview = None;
@@ -1335,6 +1391,7 @@ impl App {
     unsafe fn apply_theme(&mut self) {
         self.dark = self.settings.is_dark();
         NATIVE_DARK.set(self.dark);
+        crate::chrome::set_style(self.settings.style);
         settings::set_titlebar_dark(self.hwnd, self.dark);
         let theme = if self.dark {
             w!("DarkMode_Explorer")
@@ -1465,6 +1522,7 @@ impl App {
             .and_then(|preview| preview.resolve(p.location().directory()?, p.page))
             .filter(|view| {
                 view.page_size == self.settings.page_size
+                    && view.show_hidden == self.settings.show_hidden_files
                     && p.select_after
                         .as_ref()
                         .is_none_or(|path| view.entries.iter().any(|e| &e.path == path))
@@ -1796,6 +1854,42 @@ unsafe fn popup(hwnd: HWND, labels: &[String], at: POINT) -> Option<(usize, bool
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+
+    #[test]
+    fn create_unique_names_folders_and_files_without_clobbering() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "locus-create-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let first = create_unique(&root, true).unwrap();
+        assert!(first.is_dir());
+        assert_eq!(first.file_name().unwrap(), "新建文件夹");
+        let second = create_unique(&root, true).unwrap();
+        assert_eq!(second.file_name().unwrap(), "新建文件夹 (1)");
+        assert_ne!(first, second);
+
+        let file = create_unique(&root, false).unwrap();
+        assert!(file.is_file());
+        assert_eq!(file.file_name().unwrap(), "新建文本文档.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        let file2 = create_unique(&root, false).unwrap();
+        assert_eq!(file2.file_name().unwrap(), "新建文本文档 (1).txt");
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
 
     // Posted test messages normally get the user's real cursor position.
     // Give just those two messages the menu item's screen point as they leave the queue.
@@ -2415,6 +2509,67 @@ unsafe fn open_item(i: usize, index: Option<usize>, reveal: bool) {
     }
 }
 
+fn create_unique(directory: &Path, folder: bool) -> std::io::Result<PathBuf> {
+    let (base, ext) = if folder {
+        ("新建文件夹", "")
+    } else {
+        ("新建文本文档", ".txt")
+    };
+    for n in 0..1000u32 {
+        let name = if n == 0 {
+            format!("{base}{ext}")
+        } else {
+            format!("{base} ({n}){ext}")
+        };
+        let path = directory.join(name);
+        let result = if folder {
+            std::fs::create_dir(&path)
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map(|_| ())
+        };
+        match result {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法生成唯一的名称",
+    ))
+}
+
+unsafe fn new_item(i: usize, folder: bool) {
+    let Some((directory, location)) = state(|a| {
+        let p = &a.panes[i];
+        let directory = match p.location() {
+            Location::Folder(dir) => Some(dir.clone()),
+            _ => None,
+        }?;
+        Some((directory, p.location().clone()))
+    })
+    .flatten() else {
+        return;
+    };
+    match create_unique(&directory, folder) {
+        Ok(path) => {
+            state(|a| {
+                a.panes[i].select_after = Some(path.clone());
+                a.menu_rename = Some((i, location, path));
+                a.refresh(i, Refresh::Force);
+            });
+        }
+        Err(error) => alert(&format!(
+            "无法新建{}（{error}）",
+            if folder { "文件夹" } else { "文件" }
+        )),
+    }
+}
+
 unsafe fn begin_rename(i: usize) {
     if state(|a| a.panes[i].archive_directory().is_some()) == Some(true) {
         return;
@@ -2536,17 +2691,51 @@ unsafe fn run_shell_verb(
     paths: &[PathBuf],
     verb: &str,
 ) {
-    if matches!(verb, "paste" | "delete") {
-        state(|a| a.begin_file_change());
-    }
     if verb == "paste" && archive_actions::paste_into_folder(hwnd, i, origin, directory) {
         return;
     }
-    match shell::verb(hwnd as isize, directory, paths, verb) {
-        Err(error) => alert(&error),
-        Ok(()) if matches!(verb, "paste" | "delete") => refresh_menu_origin(i, origin),
-        Ok(()) => {}
+    // Clipboard verbs must land before an immediate paste reads the clipboard;
+    // they only advertise data and never block on a dialog.
+    if matches!(verb, "copy" | "cut") {
+        let modifiers = shell::modifier_mask();
+        if let Err(e) = shell::verb(hwnd as isize, directory, paths, verb, modifiers, None) {
+            alert(&e);
+        }
+        return;
     }
+    submit_shell(
+        i,
+        origin,
+        matches!(verb, "paste" | "delete"),
+        shell::worker::Job::Verb {
+            directory: directory.to_owned(),
+            paths: paths.to_vec(),
+            verb: verb.into(),
+        },
+    );
+}
+
+/// Hand a Shell command to the worker apartment. The window never waits on
+/// ShellExecute, property sheets, or third-party handlers.
+unsafe fn submit_shell(i: usize, origin: &Location, refresh: bool, job: shell::worker::Job) {
+    let modifiers = shell::modifier_mask();
+    let result = state(|a| {
+        if refresh {
+            a.begin_file_change();
+        }
+        a.shell_worker
+            .submit(i, origin.clone(), refresh, job, modifiers)
+    });
+    if let Some(Err(error)) = result {
+        alert(&error);
+    }
+}
+
+unsafe fn open_shell_file(i: usize, path: PathBuf) {
+    let Some(origin) = state(|a| a.panes[i].location().clone()) else {
+        return;
+    };
+    submit_shell(i, &origin, false, shell::worker::Job::Open { path });
 }
 
 unsafe fn refresh_menu_origin(i: usize, origin: &Location) {
@@ -2661,6 +2850,7 @@ unsafe fn file_context_menu(i: usize, mut point: POINT) {
                 && crate::archive::supported(&paths[0]),
             can_reveal: reveal.is_some(),
             has_directory: p.location().directory().is_some(),
+            can_create: matches!(p.location(), Location::Folder(_)),
             favorite: single_folder && a.is_favorite(&paths[0]),
             targets: a.other_targets(i),
             all_folders: !rows.is_empty() && rows.iter().all(|e| e.directory),
@@ -2699,14 +2889,42 @@ unsafe fn file_context_menu(i: usize, mut point: POINT) {
             }
             return;
         }
-        file_menu::Choice::Extension(outcome) => {
-            match outcome {
-                Ok(()) => {
-                    state(|a| a.begin_file_change());
-                    refresh_menu_origin(i, &location);
+        file_menu::Choice::OpenWith(app) => {
+            if let [path] = paths.as_slice() {
+                match app {
+                    Some(app) => submit_shell(
+                        i,
+                        &location,
+                        false,
+                        shell::worker::Job::OpenWith {
+                            command: app.command,
+                            path: path.clone(),
+                        },
+                    ),
+                    None => {
+                        if let Some(directory) = shell_directory(&location, &paths) {
+                            submit_shell(
+                                i,
+                                &location,
+                                false,
+                                shell::worker::Job::Verb {
+                                    directory: directory.to_owned(),
+                                    paths: paths.clone(),
+                                    verb: "openas".into(),
+                                },
+                            );
+                        }
+                    }
                 }
-                Err(error) => alert(&error),
             }
+            return;
+        }
+        file_menu::Choice::Extension(Ok(call)) => {
+            submit_shell(i, &location, true, shell::worker::Job::Marshalled(call));
+            return;
+        }
+        file_menu::Choice::Extension(Err(error)) => {
+            alert(&error);
             return;
         }
     };
@@ -2736,6 +2954,10 @@ unsafe fn file_context_menu(i: usize, mut point: POINT) {
                 return;
             }
             Ok(shell::MenuAction::Rename) => Command::Rename,
+            Ok(shell::MenuAction::Invoke(call)) => {
+                submit_shell(i, &location, true, shell::worker::Job::Marshalled(call));
+                return;
+            }
             Ok(shell::MenuAction::Changed) => {
                 state(|a| a.begin_file_change());
                 refresh_menu_origin(i, &location);
@@ -2817,7 +3039,19 @@ unsafe fn file_context_menu(i: usize, mut point: POINT) {
             };
             run_shell_verb(i, hwnd, &location, directory, &paths, verb);
         }
-        Command::Refresh | Command::System | Command::OpenOther => {}
+        Command::NewFolder => new_item(i, true),
+        Command::NewFile => new_item(i, false),
+        Command::CopyName => {
+            if let Err(error) = shell::copy_names_text(hwnd, &paths) {
+                alert(&error);
+            }
+        }
+        Command::OpenTerminal => {
+            if let Err(error) = shell::open_terminal(directory) {
+                alert(&error);
+            }
+        }
+        Command::Refresh | Command::System | Command::OpenOther | Command::OpenWith => {}
     }
 }
 
@@ -3134,6 +3368,16 @@ unsafe fn key(msg: &MSG) -> bool {
                 };
                 SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as _);
             }
+            0x43 if shift && focus == list => {
+                if let Some((hwnd, paths)) = state(|a| (a.hwnd, a.panes[i].paths())) {
+                    if !paths.is_empty() {
+                        if let Err(error) = shell::copy_paths_text(hwnd, &paths) {
+                            alert(&error);
+                        }
+                    }
+                }
+            }
+            0x4e if shift && focus == list => new_item(i, true),
             0x43 | 0x58 | 0x56 if focus == list => shortcut_verb(
                 i,
                 match k {
@@ -3213,7 +3457,7 @@ unsafe fn key(msg: &MSG) -> bool {
 }
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     if msg == archive_actions::DONE {
-        archive_actions::finish(hwnd);
+        archive_actions::finish();
         return 0;
     }
     if msg == WM_NOTIFY {
@@ -3455,6 +3699,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> is
         }
         WM_TIMER => {
             state(|a| a.expire_transfers());
+            state(|a| a.autosave_session());
             if IsIconic(hwnd) != 0 {
                 return 0;
             }
@@ -3493,6 +3738,15 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> is
         }
         file_actions::RENAMED => {
             finish_renames();
+            return 0;
+        }
+        shell::worker::DONE => {
+            let reply = unsafe { Box::from_raw(l as *mut shell::worker::Reply) };
+            match reply.result {
+                Err(error) => alert(&error),
+                Ok(()) if reply.refresh => refresh_menu_origin(reply.pane, &reply.origin),
+                Ok(()) => {}
+            }
             return 0;
         }
         loader::INDEXING => {
@@ -3590,7 +3844,10 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> is
             if waiting == Some(true) {
                 return 0;
             }
-            if let Some(Err(error)) = state(|a| a.save_session()) {
+            if let Some(Err(error)) = state(|a| {
+                a.session_saver.drain();
+                a.save_session()
+            }) {
                 alert(&format!("无法保存本次打开的标签页（{error}）"));
             }
         }
@@ -3598,6 +3855,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: usize, l: isize) -> is
             state(|a| {
                 a.clear_dock_view();
                 a.cancel_tab_drag();
+                a.session_saver.drain();
                 a.save_session()
             });
             return 0;

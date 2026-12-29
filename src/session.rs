@@ -9,8 +9,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 const HEADER: &[u8] = b"LocusSession\x01";
@@ -273,7 +274,7 @@ impl Session {
         order == [0, 1, 2]
     }
 
-    fn encode(&self) -> Option<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Option<Vec<u8>> {
         if !(1..=3).contains(&self.panes.len())
             || !(1..=self.panes.len()).contains(&self.count)
             || self.active >= self.count
@@ -429,31 +430,107 @@ impl Session {
         let bytes = self.encode().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Locus 会话数据无效或过大")
         })?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        publish(path, &bytes)
+    }
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Two detached windows or processes can close at once. Each writes its
+    // own file; a rename publishes one complete snapshot to the next launch.
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let next = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), next));
+        match File::create_new(&temp) {
+            Ok(f) => break (temp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
-        // Two detached windows or processes can close at once. Each writes its
-        // own file; a rename publishes one complete snapshot to the next launch.
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let (temp, mut file) = loop {
-            let next = SERIAL.fetch_add(1, Ordering::Relaxed);
-            let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), next));
-            match File::create_new(&temp) {
-                Ok(f) => break (temp, f),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// Latest-wins background writer. Encoding happens on the UI thread; the
+/// disk round trip never blocks it, so a force-killed process still leaves
+/// a recent session file behind.
+#[derive(Default)]
+pub(crate) struct Saver {
+    state: Arc<Mutex<SaveState>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct SaveState {
+    job: Option<(PathBuf, Vec<u8>)>,
+    running: bool,
+}
+
+impl Saver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn submit(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        let mut state = self.state.lock().unwrap();
+        state.job = Some((path, bytes));
+        if state.running {
+            return;
+        }
+        state.running = true;
+        let shared = Arc::clone(&self.state);
+        match std::thread::Builder::new()
+            .name("Locus session save".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut state = shared.lock().unwrap();
+                    match state.job.take() {
+                        Some(job) => job,
+                        None => {
+                            state.running = false;
+                            return;
+                        }
+                    }
+                };
+                let _ = publish(&job.0, &job.1);
+            }) {
+            Ok(handle) => self.handle = Some(handle),
+            Err(_) => {
+                // No thread available: write inline rather than lose the save.
+                state.running = false;
+                if let Some((path, bytes)) = state.job.take() {
+                    drop(state);
+                    let _ = publish(&path, &bytes);
+                }
             }
-        };
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
         }
-        result
+    }
+
+    /// Let in-flight writes finish before the final synchronous close save.
+    pub fn drain(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let idle = {
+                let state = self.state.lock().unwrap();
+                state.job.is_none() && !state.running
+            };
+            if idle || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.handle = None;
     }
 }
 
@@ -559,6 +636,7 @@ mod tests {
             entries: Arc::new(vec![]),
             total: 0,
             page_size: 100,
+            show_hidden: true,
             recency: None,
         }));
         let mut bytes = session.encode().unwrap();
@@ -588,6 +666,34 @@ mod tests {
         let corrupted = Session::decode(&bytes).unwrap();
         let cached = corrupted.panes[0].tabs[1].preview.as_ref().unwrap();
         assert!(cached.resolve(folder, 0).is_none());
+    }
+
+    #[test]
+    fn background_saver_publishes_the_latest_snapshot_and_drains() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("locus-saver-{}-{stamp}", std::process::id()));
+        let path = dir.join("session.bin");
+        let mut saver = Saver::new();
+        let first = fixture();
+        let mut next = fixture();
+        next.count = 1;
+        next.active = 0;
+        for _ in 0..8 {
+            saver.submit(path.clone(), first.encode().unwrap());
+            saver.submit(path.clone(), next.encode().unwrap());
+        }
+        saver.drain();
+        let restored = Session::load_from(&path).unwrap().unwrap();
+        assert_eq!((restored.count, restored.active), (1, 0));
+        // A drained saver accepts new work instead of staying idle forever.
+        saver.submit(path.clone(), first.encode().unwrap());
+        saver.drain();
+        assert_eq!(Session::load_from(&path).unwrap().unwrap().count, 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -576,6 +576,7 @@ mod tests {
             reveal: None,
             force: false,
             include_subfolders: false,
+            show_hidden: true,
         };
         let index = PrivateIndex::start(root, false, request.detail_fields, &|| false).unwrap();
         let config = index.config.as_ref().unwrap().0.clone();
@@ -695,6 +696,7 @@ mod tests {
             reveal: None,
             force: false,
             include_subfolders: true,
+            show_hidden: true,
         };
         let mut state = ScopeIndex::default();
         let cold = Instant::now();

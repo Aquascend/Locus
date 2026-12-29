@@ -33,11 +33,17 @@ pub enum Command {
     System = 11,
     OpenOther = 12,
     ToggleFavorite = 13,
+    OpenWith = 14,
+    NewFolder = 15,
+    NewFile = 16,
+    OpenTerminal = 17,
+    CopyName = 18,
 }
 
 pub const CUSTOMIZABLE: &[Command] = &[
     Command::Open,
     Command::OpenInNewTab,
+    Command::OpenWith,
     Command::OpenOther,
     Command::Reveal,
     Command::ToggleFavorite,
@@ -45,11 +51,18 @@ pub const CUSTOMIZABLE: &[Command] = &[
     Command::Copy,
     Command::Paste,
     Command::CopyPath,
+    Command::CopyName,
+    Command::NewFolder,
+    Command::NewFile,
     Command::Rename,
     Command::Delete,
+    Command::OpenTerminal,
     Command::Refresh,
     Command::Properties,
 ];
+
+const OPEN_WITH_OTHER: usize = 199;
+const OPEN_WITH_FIRST: usize = 200;
 
 #[derive(Clone, Copy)]
 pub struct Context {
@@ -58,6 +71,7 @@ pub struct Context {
     pub single_archive: bool,
     pub can_reveal: bool,
     pub has_directory: bool,
+    pub can_create: bool,
     pub favorite: bool,
     pub targets: [PanePosition; 2],
     pub all_folders: bool,
@@ -87,7 +101,8 @@ impl PanePosition {
 pub enum Choice {
     Command(Command),
     OpenIn(PanePosition),
-    Extension(Result<(), String>),
+    OpenWith(Option<crate::open_with::App>),
+    Extension(Result<crate::shell::InvokeCall, String>),
 }
 
 impl Command {
@@ -99,6 +114,7 @@ impl Command {
         match self {
             Self::Open => "打开",
             Self::OpenInNewTab => "在后台新标签页中打开",
+            Self::OpenWith => "打开方式",
             Self::OpenOther => "在其他栏打开",
             Self::ToggleFavorite => "添加到喜欢列表",
             Self::Reveal => "打开所在文件夹",
@@ -106,6 +122,10 @@ impl Command {
             Self::Copy => "复制",
             Self::Paste => "粘贴",
             Self::CopyPath => "复制完整路径",
+            Self::CopyName => "复制名称",
+            Self::NewFolder => "新建文件夹",
+            Self::NewFile => "新建文件",
+            Self::OpenTerminal => "在此打开终端",
             Self::Rename => "重命名",
             Self::Delete => "删除",
             Self::Properties => "属性",
@@ -119,6 +139,7 @@ impl Command {
             Self::Cut => "\tCtrl+X",
             Self::Copy => "\tCtrl+C",
             Self::Paste if context.count == 0 => "\tCtrl+V",
+            Self::NewFolder => "\tCtrl+Shift+N",
             Self::Rename => "\tF2",
             Self::Delete => "\tDelete",
             Self::Properties if context.count != 0 => "\tAlt+Enter",
@@ -131,10 +152,15 @@ impl Command {
     fn applies(self, context: Context) -> bool {
         match self {
             Self::Open | Self::Rename => context.count == 1,
+            Self::OpenWith => context.count == 1 && context.all_files,
             Self::OpenInNewTab | Self::OpenOther => context.single_folder || context.single_archive,
             Self::ToggleFavorite => context.single_folder,
             Self::Reveal => context.can_reveal,
             Self::Cut | Self::Copy | Self::Delete => context.count > 0,
+            Self::CopyName => context.count > 0,
+            Self::NewFolder | Self::NewFile | Self::OpenTerminal => {
+                context.count == 0 && context.can_create
+            }
             Self::Paste => context.single_folder || context.count == 0 && context.has_directory,
             Self::CopyPath | Self::Properties | Self::System => {
                 context.count > 0 || context.has_directory
@@ -147,12 +173,13 @@ impl Command {
         match self {
             Self::Open
             | Self::OpenInNewTab
+            | Self::OpenWith
             | Self::OpenOther
             | Self::Reveal
             | Self::ToggleFavorite => 0,
-            Self::Cut | Self::Copy | Self::Paste | Self::CopyPath => 1,
-            Self::Rename | Self::Delete => 2,
-            Self::Refresh | Self::Properties => 3,
+            Self::Cut | Self::Copy | Self::Paste | Self::CopyPath | Self::CopyName => 1,
+            Self::NewFolder | Self::NewFile | Self::Rename | Self::Delete => 2,
+            Self::OpenTerminal | Self::Refresh | Self::Properties => 3,
             Self::System => 4,
         }
     }
@@ -197,6 +224,7 @@ unsafe fn build<'a>(
     context: Context,
     hidden: u32,
     extensions: &[&'a crate::extensions::Extension],
+    apps: &[crate::open_with::App],
 ) -> Option<Popup<'a>> {
     let mut choices = commands(context, hidden).peekable();
     choices.peek()?;
@@ -219,6 +247,25 @@ unsafe fn build<'a>(
             for pos in context.targets {
                 let label = crate::app::wide(&format!("在{}打开", pos.label()));
                 AppendMenuW(handle, MF_STRING, pos.command_id(), label.as_ptr());
+            }
+            continue;
+        }
+        if cmd == Command::OpenWith {
+            let submenu = CreatePopupMenu();
+            if submenu.is_null() {
+                continue;
+            }
+            for (index, app) in apps.iter().enumerate() {
+                let label = crate::app::wide(&app.name.replace('&', "&&"));
+                AppendMenuW(submenu, MF_STRING, OPEN_WITH_FIRST + index, label.as_ptr());
+            }
+            if !apps.is_empty() {
+                AppendMenuW(submenu, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(submenu, MF_STRING, OPEN_WITH_OTHER, w!("选择其他应用…"));
+            let title = crate::app::wide(Command::OpenWith.label());
+            if AppendMenuW(handle, MF_POPUP, submenu as usize, title.as_ptr()) == 0 {
+                DestroyMenu(submenu);
             }
             continue;
         }
@@ -269,7 +316,18 @@ pub unsafe fn show(
         .iter()
         .filter(|ext| ext.applies(context) && enabled.contains(&ext.id))
         .collect();
-    let menu = build(context, hidden, &extensions)?;
+    let apps = if context.count == 1
+        && context.all_files
+        && hidden & Command::OpenWith.bit() == 0
+    {
+        paths
+            .first()
+            .map(|path| crate::open_with::apps_for(path))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let menu = build(context, hidden, &extensions, &apps)?;
     use windows::Win32::{Foundation, UI::WindowsAndMessaging as Wm};
     let chosen = match crate::shell::cascade::track(
         Foundation::HWND(hwnd),
@@ -282,6 +340,15 @@ pub unsafe fn show(
         crate::shell::cascade::Pick::Locus(id) => id,
         crate::shell::cascade::Pick::Extension(outcome) => return Some(Choice::Extension(outcome)),
     };
+    if chosen as usize == OPEN_WITH_OTHER {
+        return Some(Choice::OpenWith(None));
+    }
+    if let Some(app) = (chosen as usize)
+        .checked_sub(OPEN_WITH_FIRST)
+        .and_then(|index| apps.get(index))
+    {
+        return Some(Choice::OpenWith(Some(app.clone())));
+    }
     if let Some(pos) = context
         .targets
         .into_iter()
@@ -306,6 +373,7 @@ mod tests {
             single_archive: false,
             can_reveal: true,
             has_directory: false,
+            can_create: false,
             favorite: false,
             targets: [PanePosition::Middle, PanePosition::Right],
             all_folders: false,
@@ -313,13 +381,17 @@ mod tests {
         };
         let choices = |scope, hidden| commands(scope, hidden).collect::<Vec<_>>();
         assert!(choices(file, 0).contains(&Command::Reveal));
+        assert!(choices(file, 0).contains(&Command::OpenWith));
         assert!(!choices(file, 0).contains(&Command::Paste));
         assert!(!choices(file, 0).contains(&Command::OpenOther));
         assert!(!choices(file, 0).contains(&Command::ToggleFavorite));
         let folder = Context {
             single_folder: true,
+            all_files: false,
+            all_folders: true,
             ..file
         };
+        assert!(!choices(folder, 0).contains(&Command::OpenWith));
         assert!(choices(folder, 0).contains(&Command::OpenInNewTab));
         assert!(choices(folder, 0).contains(&Command::OpenOther));
         assert!(choices(folder, 0).contains(&Command::ToggleFavorite));
@@ -343,5 +415,35 @@ mod tests {
             0
         )
         .contains(&Command::Paste));
+    }
+
+    #[test]
+    fn creation_terminal_and_copy_name_follow_context() {
+        let base = Context {
+            count: 0,
+            single_folder: false,
+            single_archive: false,
+            can_reveal: false,
+            has_directory: true,
+            can_create: true,
+            favorite: false,
+            targets: [PanePosition::Left, PanePosition::Right],
+            all_folders: false,
+            all_files: false,
+        };
+        let choices = |scope, hidden| commands(scope, hidden).collect::<Vec<_>>();
+        let folder = choices(base, 0);
+        assert!(folder.contains(&Command::NewFolder));
+        assert!(folder.contains(&Command::NewFile));
+        assert!(folder.contains(&Command::OpenTerminal));
+        assert!(!folder.contains(&Command::CopyName));
+        let archive = Context { can_create: false, ..base };
+        assert!(!choices(archive, 0).contains(&Command::NewFolder));
+        assert!(!choices(archive, 0).contains(&Command::OpenTerminal));
+        let selected = Context { count: 2, ..base };
+        assert!(choices(selected, 0).contains(&Command::CopyName));
+        assert!(!choices(selected, 0).contains(&Command::NewFolder));
+        assert!(!choices(base, Command::NewFolder.bit()).contains(&Command::NewFolder));
+        assert!(choices(base, Command::NewFolder.bit()).contains(&Command::NewFile));
     }
 }

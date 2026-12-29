@@ -2,7 +2,7 @@ use super::*;
 use std::{fs, process::Command, thread, time::Instant};
 use windows_sys::Win32::System::{
     DataExchange::{
-        CloseClipboard, CountClipboardFormats, EmptyClipboard, IsClipboardFormatAvailable,
+        CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable,
         OpenClipboard,
     },
     Ole::CF_HDROP,
@@ -107,11 +107,12 @@ unsafe fn in_private_station(root: &Path) {
     let desktop = CreateDesktopW(name.as_ptr(), null(), null(), 0, GENERIC_ALL, null());
     assert!(!desktop.is_null());
     assert_ne!(SetThreadDesktop(desktop), 0);
-    assert_eq!(
-        CountClipboardFormats(),
-        0,
-        "noninteractive station clipboard is in use"
-    );
+    // Recent Windows builds pre-seed a fresh station's clipboard with
+    // placeholder formats. Clear them here; the private station itself keeps
+    // the user's real clipboard untouched.
+    assert_ne!(OpenClipboard(null_mut()), 0);
+    EmptyClipboard();
+    CloseClipboard();
     let zip = root.join("示例.zip");
     let folder = root.join("内部目录");
     let regular = root.join("源目录");

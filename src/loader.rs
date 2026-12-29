@@ -88,6 +88,7 @@ struct Request {
     per_page: usize,
     reveal: Option<PathBuf>,
     include_subfolders: bool,
+    show_hidden: bool,
     force: bool,
 }
 pub struct Loader {
@@ -244,6 +245,7 @@ fn local_page(
 
 struct LocalSnapshot {
     recency: Option<RecencyScale>,
+    show_hidden: bool,
     directory: PathBuf,
     archive: Option<PathBuf>,
     sort: (SortKey, bool),
@@ -257,12 +259,15 @@ struct FolderCache {
 }
 
 impl FolderCache {
-    fn take(&self, path: &Path, force: bool) -> Option<LocalSnapshot> {
+    fn take(&self, path: &Path, request: &Request) -> Option<LocalSnapshot> {
         let mut recent = self.recent.lock().unwrap();
         let index = recent.iter().position(|s| s.directory == path)?;
         let snapshot = recent.remove(index)?;
         drop(recent);
-        (!force && snapshot.watch.as_ref().is_some_and(|w| !w.changed())).then_some(snapshot)
+        (!request.force
+            && snapshot.show_hidden == request.show_hidden
+            && snapshot.watch.as_ref().is_some_and(|w| !w.changed()))
+        .then_some(snapshot)
     }
 
     fn put(&self, snapshot: LocalSnapshot) {
@@ -357,7 +362,7 @@ impl Request {
         cache: &FolderCache,
     ) -> Result<Listing, String> {
         if query.is_none() {
-            if let Some(snapshot) = cache.take(directory, self.force) {
+            if let Some(snapshot) = cache.take(directory, self) {
                 return self.snapshot_page(snapshot, directory, None, obsolete, cache);
             }
         }
@@ -374,9 +379,13 @@ impl Request {
         if obsolete() {
             return Err(String::new());
         }
+        if !self.show_hidden {
+            rows.retain(|entry| !model::is_hidden(entry));
+        }
         model::sort(&mut rows, self.key, self.descending);
         let snapshot = LocalSnapshot {
             recency: None,
+            show_hidden: self.show_hidden,
             archive: Some(file.into()),
             directory: directory.into(),
             sort: (self.key, self.descending),
@@ -393,7 +402,7 @@ impl Request {
     ) -> Result<Listing, String> {
         let sort = (self.key, self.descending);
         let mut redirected_to = None;
-        let snapshot = match cache.take(path, self.force) {
+        let snapshot = match cache.take(path, self) {
             Some(snapshot) => snapshot,
             None => {
                 let read = |dir: &Path| -> io::Result<LocalSnapshot> {
@@ -405,9 +414,13 @@ impl Request {
                     if obsolete() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
+                    if !self.show_hidden {
+                        rows.retain(|entry| !model::is_hidden(entry));
+                    }
                     model::sort(&mut rows, self.key, self.descending);
                     Ok(LocalSnapshot {
                         recency: None,
+                        show_hidden: self.show_hidden,
                         directory: dir.into(),
                         archive: None,
                         sort,
@@ -427,7 +440,7 @@ impl Request {
                             }
                             return Err(model::folder_error(path, error));
                         };
-                        let snapshot = match cache.take(&target, self.force) {
+                        let snapshot = match cache.take(&target, self) {
                             Some(snapshot) => snapshot,
                             None => read(&target).map_err(|e| model::folder_error(&target, e))?,
                         };
@@ -547,6 +560,7 @@ impl Loader {
                 per_page: per_page.clamp(1, 500),
                 reveal,
                 include_subfolders: settings.search_subfolders,
+                show_hidden: settings.show_hidden_files,
                 detail_fields: everything::DetailFields::new(
                     settings.show_created, settings.show_accessed, settings.show_attributes,
                 ),
@@ -666,36 +680,44 @@ mod tests {
             per_page: 1,
             reveal: None,
             include_subfolders: true,
+            show_hidden: true,
             force: false,
         };
         // Synthetic rows keep the watched folder quiet until the invalidation check.
-        let rows = [("a.txt", 1), ("b.txt", 2)]
-            .map(|(name, seconds)| {
-                model::entry(root.join(name), false, None, Some(UNIX_EPOCH + Duration::from_secs(seconds)))
+        let rows = [("subdir", true, 3), ("a.txt", false, 1), ("b.txt", false, 2)]
+            .map(|(name, directory, seconds)| {
+                model::entry(root.join(name), directory, None, Some(UNIX_EPOCH + Duration::from_secs(seconds)))
             })
             .into();
         let cache = FolderCache::default();
         cache.put(LocalSnapshot {
             recency: None,
+            show_hidden: request.show_hidden,
             archive: None,
             directory: root.clone(),
             sort: (SortKey::Name, false),
             rows,
             watch: Watch::new(&root),
         });
-        request.page = 1;
+        request.page = 2;
         let second = request.folder_page(&root, &|| false, &cache).unwrap();
         assert_eq!(second.entries[0].path, root.join("b.txt"));
         let scale = second.recency.unwrap();
-        assert_eq!(scale.strength(&second.entries[0]), 5);
+        let middle = scale.strength(&second.entries[0]);
+        assert!(middle > 0 && middle < 5);
         request.page = 0;
+        let folder = request.folder_page(&root, &|| false, &cache).unwrap();
+        assert_eq!(folder.recency, Some(scale));
+        assert!(folder.entries[0].directory);
+        assert_eq!(scale.strength(&folder.entries[0]), 5);
+        request.page = 1;
         let first = request.folder_page(&root, &|| false, &cache).unwrap();
         assert_eq!(first.recency, Some(scale));
         assert_eq!(scale.strength(&first.entries[0]), 0);
         // A visit to a different folder should not evict an unchanged back target.
         let other = std::env::current_dir().unwrap().join("res");
         request.folder_page(&other, &|| false, &cache).unwrap();
-        request.page = 0;
+        request.page = 1;
         request.descending = true;
         let reversed = request.folder_page(&root, &|| false, &cache).unwrap();
         assert_eq!(reversed.entries[0].name, "b.txt");
@@ -729,5 +751,60 @@ mod tests {
         assert!(request.folder_page(&root, &|| true, &cache).is_err());
         let absent = root.join("missing");
         assert!(request.folder_page(&absent, &|| false, &cache).is_err());
+    }
+
+    #[test]
+    fn hiding_hidden_and_system_items_filters_pages_and_recency() {
+        use std::{fs, os::windows::ffi::OsStrExt, time::{SystemTime, UNIX_EPOCH}};
+        let root = std::env::temp_dir().join(format!(
+            "locus-hidden-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = {
+            struct Folder(std::path::PathBuf);
+            impl Drop for Folder {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            Folder(root.clone())
+        };
+        fs::write(root.join("visible.txt"), b"a").unwrap();
+        let hidden = root.join("secret.txt");
+        fs::write(&hidden, b"b").unwrap();
+        let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            assert_ne!(
+                SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE),
+                0
+            );
+        }
+        let mut request = Request {
+            detail_fields: Default::default(),
+            relative_recency: false,
+            generation: 1,
+            location: Location::Folder(root.clone()),
+            key: SortKey::Name,
+            descending: false,
+            page: 0,
+            per_page: 50,
+            reveal: None,
+            include_subfolders: true,
+            show_hidden: false,
+            force: false,
+        };
+        let cache = FolderCache::default();
+        let filtered = request.folder_page(&root, &|| false, &cache).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.entries[0].name, "visible.txt");
+        request.show_hidden = true;
+        let all = request.folder_page(&root, &|| false, &cache).unwrap();
+        assert_eq!(all.total, 2);
+        request.show_hidden = false;
+        let filtered = request.folder_page(&root, &|| false, &cache).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.entries[0].name, "visible.txt");
     }
 }

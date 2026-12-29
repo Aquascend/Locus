@@ -171,6 +171,131 @@ impl SidebarLayout {
 const fn color(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ColorStyle {
+    Celadon = 0,
+    Indigo = 1,
+    Plum = 2,
+    Forest = 3,
+    Amber = 4,
+    Rose = 5,
+    Graphite = 6,
+}
+pub(crate) const STYLE_COUNT: usize = 7;
+pub(crate) const STYLES: [ColorStyle; STYLE_COUNT] = [
+    ColorStyle::Celadon,
+    ColorStyle::Indigo,
+    ColorStyle::Plum,
+    ColorStyle::Forest,
+    ColorStyle::Amber,
+    ColorStyle::Rose,
+    ColorStyle::Graphite,
+];
+impl ColorStyle {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Celadon => "青瓷",
+            Self::Indigo => "黛蓝",
+            Self::Plum => "绛紫",
+            Self::Forest => "松绿",
+            Self::Amber => "琥珀",
+            Self::Rose => "玫瑰",
+            Self::Graphite => "石墨",
+        }
+    }
+    pub(crate) fn from_index(index: u8) -> Self {
+        STYLES.get(index as usize).copied().unwrap_or(Self::Celadon)
+    }
+}
+
+// Each style pairs its accent (selection, controls) with a muted complementary
+// ember for the recency highlight. The ember is deliberately a different hue from
+// the accent so recent rows never read as selected rows, and every style gets its
+// own ember so the highlight visibly tracks the chosen color style.
+const ACCENT: [[u32; 2]; STYLE_COUNT] = [
+    [color(13, 115, 107), color(94, 234, 212)],
+    [color(67, 86, 190), color(140, 160, 255)],
+    [color(140, 70, 150), color(214, 150, 225)],
+    [color(40, 120, 70), color(120, 210, 140)],
+    [color(190, 120, 30), color(240, 180, 90)],
+    [color(190, 70, 110), color(240, 140, 175)],
+    [color(70, 86, 98), color(170, 190, 205)],
+];
+const TINT: [[u32; 2]; STYLE_COUNT] = [
+    [color(205, 235, 230), color(22, 66, 62)],
+    [color(214, 221, 247), color(38, 46, 86)],
+    [color(235, 216, 240), color(66, 40, 72)],
+    [color(210, 235, 215), color(30, 64, 42)],
+    [color(247, 228, 196), color(78, 58, 28)],
+    [color(247, 216, 228), color(78, 38, 54)],
+    [color(222, 228, 233), color(52, 62, 70)],
+];
+const EMBER: [[u32; 2]; STYLE_COUNT] = [
+    [color(206, 112, 116), color(224, 132, 136)],
+    [color(214, 164, 96), color(228, 180, 110)],
+    [color(150, 176, 110), color(170, 196, 130)],
+    [color(200, 120, 164), color(220, 140, 184)],
+    [color(120, 156, 204), color(140, 176, 224)],
+    [color(110, 172, 164), color(130, 192, 184)],
+    [color(156, 140, 190), color(176, 160, 210)],
+];
+const SURFACE: [u32; 2] = [0xffffff, color(32, 39, 44)];
+
+static STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn style() -> ColorStyle {
+    ColorStyle::from_index(STYLE.load(std::sync::atomic::Ordering::Relaxed))
+}
+pub(crate) fn set_style(style: ColorStyle) {
+    STYLE.store(style as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+const fn channel(base: u32, ember: u32, shift: u32, num: u32, den: u32) -> u32 {
+    let b = ((base >> shift) & 255) as i32;
+    let e = ((ember >> shift) & 255) as i32;
+    let v = b + (e - b) * num as i32 / den as i32;
+    let v = if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    };
+    (v as u32) << shift
+}
+const fn blend(base: u32, ember: u32, num: u32, den: u32) -> u32 {
+    channel(base, ember, 0, num, den)
+        | channel(base, ember, 8, num, den)
+        | channel(base, ember, 16, num, den)
+}
+const RECENCY_RAMP: [u32; 6] = [0, 12, 20, 28, 38, 50];
+const fn build_recency() -> [[[u32; 6]; 2]; STYLE_COUNT] {
+    let mut table = [[[0u32; 6]; 2]; STYLE_COUNT];
+    let mut s = 0;
+    while s < STYLE_COUNT {
+        let mut d = 0;
+        while d < 2 {
+            let mut l = 0;
+            while l < 6 {
+                table[s][d][l] = if l == 0 {
+                    SURFACE[d]
+                } else {
+                    blend(SURFACE[d], EMBER[s][d], RECENCY_RAMP[l], 100)
+                };
+                l += 1;
+            }
+            d += 1;
+        }
+        s += 1;
+    }
+    table
+}
+const RECENCY: [[[u32; 6]; 2]; STYLE_COUNT] = build_recency();
+pub(crate) fn recency_background(style: ColorStyle, dark: bool, level: u8) -> u32 {
+    RECENCY[style as usize][dark as usize][level.min(5) as usize]
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     frame: u32,
@@ -198,8 +323,8 @@ impl Palette {
         secondary: color(73, 91, 98),
         ghost: color(94, 111, 118),
         muted_line: color(214, 223, 226),
-        accent: color(4, 105, 97),
-        tint: color(212, 237, 232),
+        accent: ACCENT[0][0],
+        tint: TINT[0][0],
     };
     const DARK: Self = Self {
         frame: color(21, 26, 30),
@@ -212,15 +337,17 @@ impl Palette {
         secondary: color(183, 199, 205),
         ghost: color(153, 171, 177),
         muted_line: color(53, 66, 73),
-        accent: color(120, 218, 201),
-        tint: color(38, 77, 73),
+        accent: ACCENT[0][1],
+        tint: TINT[0][1],
     };
-    pub(crate) const fn new(dark: bool) -> Self {
-        if dark {
-            Self::DARK
-        } else {
-            Self::LIGHT
-        }
+    pub(crate) fn styled(dark: bool, style: ColorStyle) -> Self {
+        let mut palette = if dark { Self::DARK } else { Self::LIGHT };
+        palette.accent = ACCENT[style as usize][dark as usize];
+        palette.tint = TINT[style as usize][dark as usize];
+        palette
+    }
+    pub(crate) fn new(dark: bool) -> Self {
+        Self::styled(dark, style())
     }
 }
 pub(crate) fn caption_button_colors(
@@ -1231,7 +1358,20 @@ impl Canvas<'_> {
         } else if p.error.is_some() {
             "读取失败".into()
         } else if selected > 0 {
-            format!("已选 {selected} 项  ·  共 {} 项", p.total)
+            let bytes: u64 = crate::list::selected(p.list)
+                .iter()
+                .filter_map(|&n| p.entries.get(n))
+                .filter_map(|entry| entry.size)
+                .sum();
+            if bytes > 0 {
+                format!(
+                    "已选 {selected} 项（{}）  ·  共 {} 项",
+                    crate::model::size_text(bytes),
+                    p.total
+                )
+            } else {
+                format!("已选 {selected} 项  ·  共 {} 项", p.total)
+            }
         } else if matches!(p.location(), Location::Search(_))
             && p.entries.len()
                 < a.settings.page_size.min(
@@ -1405,6 +1545,39 @@ mod tests {
         assert!(!scroll.scrollable_at(146));
         assert_eq!(scroll.layout(&widths, 2, 16, 800), (0, 5));
         assert!(!scroll.scrollable_at(100));
+    }
+
+    #[test]
+    fn recency_hue_tracks_style_and_never_reads_as_orange_or_selection() {
+        use super::{recency_background, ColorStyle, Palette, STYLES};
+        for dark in [false, true] {
+            let tops: Vec<u32> = STYLES
+                .iter()
+                .map(|&s| recency_background(s, dark, 5))
+                .collect();
+            for i in 0..tops.len() {
+                for j in i + 1..tops.len() {
+                    assert_ne!(
+                        tops[i], tops[j],
+                        "styles {i} and {j} share a recency hue (dark={dark})"
+                    );
+                }
+            }
+            for (i, &s) in STYLES.iter().enumerate() {
+                assert_ne!(
+                    tops[i],
+                    Palette::styled(dark, s).tint,
+                    "recency must not equal the selection tint (style {i}, dark={dark})"
+                );
+            }
+        }
+        let default = recency_background(ColorStyle::Celadon, false, 5);
+        let g = ((default >> 8) & 255) as i32;
+        let b = ((default >> 16) & 255) as i32;
+        assert!(
+            (g - b).abs() <= 20,
+            "default recency should not read orange: {default:06x}"
+        );
     }
 }
 

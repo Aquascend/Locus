@@ -12,6 +12,7 @@ mod frame;
 mod list;
 mod loader;
 mod model;
+mod open_with;
 mod session;
 mod settings;
 mod shell;
